@@ -274,3 +274,58 @@ possible position for Bun, but Bun is a dead end upstream.
   TypeScript implementation could also drop Chaquopy/Python
   entirely, with Bun doubling as app runtime and challenge engine.
   Not started; recorded here as the agreed direction.
+
+---
+
+## Addendum 3 (2026-11-28 evening, mio): parallel batch, backgrounding, v0.1.7 UI fix
+
+### Multi-download batch on device (v0.1.6, 6 videos, max-parallel 4)
+
+Extraction under 4-way parallelism: 11.0–15.8 s per video (solo:
+7.7–9.1 s), all four slots extracted within ~16 s wall-clock;
+exactly one solve per video; the shim's PID-unique spool files did
+not collide. One small video (4.7 MB) completed inside the batch
+(25.1 s total).
+
+Transfer, measured from the surviving `.part` files after the
+batch was interrupted: the four concurrent connections moved
+13.6 / 22.9 / 34.0 / 41.2 MB at individually ~248–810 KiB/s —
+the same range as a solo download (578 KiB/s average) — for an
+**aggregate of ~2,400 KiB/s ≈ 19–20 Mbps**, matching Yosuke's
+observation that mineo delivered ~20 Mbps to the foreground
+YouTube app. Conclusion: the throttle is per-connection, and
+parallelism multiplies aggregate throughput roughly by the number
+of connections. (Caveat: the batch ran on mineo LTE, the solo
+baseline on store WiFi — not a controlled A/B, but the
+"per-connection similar, aggregate ≈ sum" shape is readable
+regardless.) This also strengthens the case that range-parallel
+within a single download would work the same way; still unmeasured
+directly.
+
+### Backgrounding kills downloads — correct behaviour, production requirement
+
+Four of the batch's downloads died together with DNS errors
+(Errno 7, gave up after 3 retries) when Yosuke switched apps.
+Yosuke's verdict: **correct behaviour** — this test app has no
+foreground service, so Android stopping it in the background is
+by design (same pattern as the v0.1.2 backgrounding observation).
+Recorded as a requirement for the production YT Offline app:
+downloads must run under a foreground service, and should resume
+across network/app transitions (the `.part` files survive, so a
+re-run resumes).
+
+### v0.1.7: UI non-blocking fix (commit `268881a`)
+
+Yosuke reported continuous selection felt heavy. Causes found in
+code: the 600 ms progress poller notified listeners every cycle
+(the live log always changes) and MainActivity's listener rebound
+the entire feed list on every notification; the poller read each
+running download's whole log file every cycle; enqueue/cancel did
+cancel-flag file IO on the UI thread. Fix: listeners receive the
+changed video id and only that row is rebound
+(`notifyItemChanged`); the poller reads only the log tail (12 KB,
+RandomAccessFile) and notifies only on actual state change;
+flag IO moved to a background executor. Engine unchanged.
+CI run 46131166439 success; APK SHA-256 `b448247a…`, signer
+unchanged. **Yosuke confirmed on device: "いい感じ" — the
+heaviness is gone.**
