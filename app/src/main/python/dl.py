@@ -48,6 +48,14 @@ on the VM over the phone's egress (see the reports/ addendum):
     the single-file format 18 comes from; the visionos client added
     ~4 s and only HLS variants. The format table therefore lists
     ~31 formats instead of ~49.
+
+v0.1.5: on-device v0.1.4 failed -- Bun started but died with
+"error loading current directory (CouldntReadCurrentDirectory)"
+because the app process's CWD is not readable by Bun, so the
+n-challenge solve failed and only image formats remained. Fix:
+dl.init() now chdir()s to the app's files dir (yt-dlp spawns the JS
+runtime with the process CWD inherited). The VM host test could not
+see this because the shell's CWD there is readable.
 """
 
 from __future__ import annotations
@@ -75,6 +83,17 @@ def init(dl_dir: str, bun_path: str | None = None) -> str:
         files_dir = str(_DL_DIR.parent)
         os.environ.setdefault("HOME", files_dir)
         os.environ.setdefault("XDG_CACHE_HOME", files_dir)
+        # Bun also refuses to start when the process working directory
+        # cannot be read ("error loading current directory /
+        # CouldntReadCurrentDirectory", seen on device in v0.1.4: the
+        # app process CWD is not app-readable, the n-challenge solve
+        # died with returncode 1 and extraction ended with only image
+        # formats). yt-dlp spawns the runtime inheriting this process's
+        # CWD, so move it to the files dir once here.
+        try:
+            os.chdir(files_dir)
+        except OSError:
+            pass
     return json.dumps(
         {
             "ok": True,
