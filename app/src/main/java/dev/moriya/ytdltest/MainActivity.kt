@@ -1,0 +1,323 @@
+package dev.moriya.ytdltest
+
+import android.content.Intent
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MainActivity : AppCompatActivity() {
+    private lateinit var status: TextView
+    private lateinit var modeChip: TextView
+    private lateinit var parallelValue: TextView
+    private lateinit var feedAdapter: FeedAdapter
+    private var economyIds: List<String> = emptyList()
+    private var continuous: Boolean = false
+    private val dlListener = { feedAdapter.notifyDataSetChanged() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("settings", 0)
+        continuous = prefs.getBoolean("continuous", false)
+        DownloadManager.maxParallel = prefs.getInt("max_parallel", 4)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Ui.BG)
+            val sb = resources.getIdentifier("status_bar_height", "dimen", "android")
+            setPadding(0, if (sb > 0) resources.getDimensionPixelSize(sb) else 0, 0, 0)
+        }
+
+        // Header: app name + version + bundled yt-dlp version.
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(2))
+        }
+        header.addView(Ui.text(this, "YT-DL Test", 19f, Ui.TEXT, true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(Ui.text(this, "v${BuildConfig.VERSION_NAME} / yt-dlp ${BuildConfig.YTDLP_VERSION}", 11.5f, Ui.MUTED))
+        root.addView(header)
+
+        // Controls: continuous-selection toggle, max-parallel stepper, refresh.
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(2))
+        }
+        modeChip = Ui.chip(this, "", continuous).apply {
+            setOnClickListener {
+                continuous = !continuous
+                prefs.edit().putBoolean("continuous", continuous).apply()
+                refreshModeChip()
+            }
+        }
+        controls.addView(modeChip)
+        val refresh = Ui.chip(this, "feed 更新").apply {
+            setOnClickListener { loadFeed() }
+        }
+        controls.addView(refresh, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        controls.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        controls.addView(Ui.text(this, "最大並列", 13f, Ui.MUTED))
+        val minus = Ui.chip(this, "−").apply {
+            setOnClickListener { stepParallel(-1) }
+        }
+        controls.addView(minus, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        parallelValue = Ui.text(this, "${DownloadManager.maxParallel}", 15f, Ui.TEXT, true).apply {
+            setPadding(dp(10), 0, dp(10), 0)
+        }
+        controls.addView(parallelValue)
+        val plus = Ui.chip(this, "＋").apply {
+            setOnClickListener { stepParallel(1) }
+        }
+        controls.addView(plus)
+        root.addView(controls)
+
+        // Manual input row (for videos the feed does not carry).
+        val manual = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(2))
+        }
+        val input = EditText(this).apply {
+            hint = "videoId または YouTube URL"
+            setHintTextColor(Ui.MUTED)
+            setTextColor(Ui.TEXT)
+            textSize = 14f
+            background = Ui.rounded(Ui.SURFACE, 20, this@MainActivity)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setSingleLine(true)
+        }
+        manual.addView(input)
+        val go = Ui.chip(this, "DL", true).apply {
+            setOnClickListener {
+                val id = parseVideoId(input.text.toString())
+                if (id == null) {
+                    status.text = "videoId を解釈できませんでした"
+                } else {
+                    val v = Video(id = id, title = id)
+                    DownloadManager.enqueue(v)
+                    openDetail(v)
+                }
+            }
+        }
+        manual.addView(go, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
+        root.addView(manual)
+
+        status = Ui.text(this, "読み込み中…", 12.5f, Ui.MUTED).apply {
+            setPadding(dp(16), dp(6), dp(16), dp(4))
+        }
+        root.addView(status)
+
+        feedAdapter = FeedAdapter()
+        val rv = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = feedAdapter
+            setPadding(dp(12), 0, dp(12), dp(8))
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        root.addView(rv)
+        setContentView(root)
+
+        refreshModeChip()
+        loadEconomyIds()
+        loadFeed()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        DownloadManager.addListener(dlListener)
+    }
+
+    override fun onStop() {
+        DownloadManager.removeListener(dlListener)
+        super.onStop()
+    }
+
+    private fun refreshModeChip() {
+        modeChip.text = if (continuous) "連続選択：ON" else "連続選択：OFF"
+        modeChip.background = Ui.rounded(if (continuous) Ui.ACCENT else Ui.SURFACE, 16, this)
+        modeChip.setTextColor(if (continuous) 0xFF000000.toInt() else Ui.TEXT)
+    }
+
+    private fun stepParallel(delta: Int) {
+        val n = (DownloadManager.maxParallel + delta).coerceIn(1, 16)
+        DownloadManager.setMaxParallel(n)
+        getSharedPreferences("settings", 0).edit().putInt("max_parallel", n).apply()
+        parallelValue.text = "$n"
+    }
+
+    private fun loadEconomyIds() {
+        try {
+            val text = assets.open("groups.json").bufferedReader().readText()
+            val arr = JSONArray(text)
+            for (i in 0 until arr.length()) {
+                val g = arr.getJSONObject(i)
+                if (g.optString("name") == "経済") {
+                    val ids = g.getJSONArray("channel_ids")
+                    economyIds = (0 until ids.length()).map { ids.getString(it) }
+                }
+            }
+        } catch (e: Exception) {
+            status.text = "groups.json の読み込みに失敗しました: ${e.message}"
+        }
+    }
+
+    private fun loadFeed() {
+        if (economyIds.isEmpty()) {
+            status.text = "経済グループのチャンネルがありません"
+            return
+        }
+        status.text = "経済 ${economyIds.size} チャンネルの feed を取得中…"
+        Bridge.call("feeds", JSONArray(economyIds).toString()) { data, err ->
+            if (err != null || data == null) {
+                status.text = "feed 取得に失敗しました: $err"
+                return@call
+            }
+            val itemsArr = data.optJSONArray("items")
+            val items = ArrayList<Video>()
+            if (itemsArr != null) {
+                for (i in 0 until itemsArr.length()) {
+                    val v = Video.from(itemsArr.getJSONObject(i))
+                    if (v.id.isNotBlank()) items.add(v)
+                }
+            }
+            val errors = data.optJSONObject("errors")
+            val errCount = errors?.length() ?: 0
+            feedAdapter.set(items)
+            status.text = "経済 feed：最新 ${items.size} 件" +
+                if (errCount > 0) "（${errCount} チャンネル取得失敗）" else ""
+        }
+    }
+
+    private fun openDetail(v: Video) {
+        startActivity(Intent(this, DetailActivity::class.java).apply {
+            putExtra("video_id", v.id)
+            putExtra("title", v.title)
+            putExtra("channel_name", v.channelName)
+        })
+    }
+
+    private fun onRowTap(v: Video) {
+        if (!continuous) {
+            openDetail(v)
+            return
+        }
+        when (DownloadManager.state(v.id)?.status) {
+            DlStatus.QUEUED -> DownloadManager.cancelQueued(v.id)
+            DlStatus.RUNNING, DlStatus.DONE, DlStatus.FAILED, DlStatus.NO_SINGLE ->
+                openDetail(v)
+            null -> DownloadManager.enqueue(v)
+        }
+    }
+
+    private fun parseVideoId(raw: String): String? {
+        val s = raw.trim()
+        if (s.matches(Regex("^[A-Za-z0-9_-]{11}$"))) return s
+        val m = Regex("[?&]v=([A-Za-z0-9_-]{11})").find(s)
+            ?: Regex("youtu\\.be/([A-Za-z0-9_-]{11})").find(s)
+            ?: Regex("shorts/([A-Za-z0-9_-]{11})").find(s)
+        return m?.groupValues?.get(1)
+    }
+
+    inner class FeedAdapter : RecyclerView.Adapter<FeedAdapter.Holder>() {
+        private var items: List<Video> = emptyList()
+
+        fun set(newItems: List<Video>) {
+            items = newItems
+            notifyDataSetChanged()
+        }
+
+        override fun getItemCount() = items.size
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
+            val ctx = parent.context
+            val rootRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, ctx.dp(8), 0, ctx.dp(8))
+                isClickable = true
+            }
+            val iv = ImageView(ctx).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                layoutParams = LinearLayout.LayoutParams(ctx.dp(120), ctx.dp(68))
+                background = Ui.rounded(Ui.SURFACE, 8, ctx)
+                clipToOutline = true
+            }
+            rootRow.addView(iv)
+            val col = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setPadding(ctx.dp(10), 0, 0, 0)
+            }
+            val title = Ui.text(ctx, "", 14f, Ui.TEXT, true).apply { maxLines = 2 }
+            val meta = Ui.text(ctx, "", 12f, Ui.MUTED).apply { setPadding(0, ctx.dp(3), 0, 0) }
+            val dl = Ui.text(ctx, "", 12f, Ui.MUTED).apply { setPadding(0, ctx.dp(3), 0, 0) }
+            col.addView(title); col.addView(meta); col.addView(dl)
+            rootRow.addView(col)
+            return Holder(rootRow, iv, title, meta, dl)
+        }
+
+        override fun onBindViewHolder(holder: Holder, position: Int) {
+            val v = items[position]
+            Img.load(holder.iv, Img.thumbUrl(v.id))
+            holder.title.text = v.title
+            holder.meta.text = listOfNotNull(
+                v.channelName,
+                v.published,
+                v.views,
+            ).joinToString(" ・ ")
+            val st = DownloadManager.state(v.id)
+            holder.dl.text = when (st?.status) {
+                null -> ""
+                DlStatus.QUEUED -> "待機中（タップで取消）"
+                DlStatus.RUNNING ->
+                    "DL中 ${"%.0f".format(st.percent)}%" +
+                        (if (st.totalBytes > 0) " / ${Ui.fmtBytes(st.totalBytes)}" else "") +
+                        " ・ ${Ui.fmtSpeed(st.speedBps)}"
+                DlStatus.DONE -> "完了：${st.formatLabel} / ${Ui.fmtBytes(st.filesize)}"
+                DlStatus.FAILED -> "失敗（タップで詳細）"
+                DlStatus.NO_SINGLE -> "単一ファイル形式なし（タップで詳細）"
+            }
+            holder.dl.setTextColor(
+                when (st?.status) {
+                    DlStatus.DONE -> Ui.OK
+                    DlStatus.FAILED, DlStatus.NO_SINGLE -> Ui.NG
+                    DlStatus.RUNNING, DlStatus.QUEUED -> Ui.ACCENT
+                    null -> Ui.MUTED
+                }
+            )
+            holder.root.setOnClickListener { onRowTap(v) }
+        }
+
+        inner class Holder(
+            val root: View,
+            val iv: ImageView,
+            val title: TextView,
+            val meta: TextView,
+            val dl: TextView,
+        ) : RecyclerView.ViewHolder(root)
+    }
+}
