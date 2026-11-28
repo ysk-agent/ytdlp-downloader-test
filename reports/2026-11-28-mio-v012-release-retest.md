@@ -112,3 +112,41 @@ table from that same extraction's info dict.
   from the two-pass extraction in dl.py.
 - PO Token survey status is unchanged from Moka's report §4
   (bgutil-under-Bun mint via moto egress still prepared-but-unrun).
+
+## Addendum (same day) — 1-pass download verification
+
+Yosuke asked whether the double challenge solving (§4) can be removed,
+and that parallel downloads should also solve fewer times. Verified on
+this VM over the moto egress (chain forwarder 127.0.0.1:18080), with
+the app's exact stack (yt-dlp 2026.11.23, yt-dlp-ejs 0.8.0,
+quickjs-ng 0.18.0 built for the host), video `iOL9gzoQxwI`. Media
+downloads were aborted after 512 KiB via the progress hook; scripts in
+`~/workspace/ytdlp-downloader-test-release/verify-1pass/`.
+
+| Variant | Solves | Actual format | First byte |
+| --- | --- | --- | --- |
+| A: current 2-pass (baseline) | 2 | 18 | 51.7 s (extract done 27.8 s) |
+| B1: selector string at construction, single `extract_info(download=True)` | 1 | 18 | 25.5 s |
+| B2: extract once, `process_ie_result` on an info copy trimmed to the chosen format | 1 | 18 | 27.9 s (extract done 25.9 s) |
+
+Both 1-pass variants work and download the same format 18. Notes:
+
+- **Pitfall found the hard way:** setting `ydl.params["format"]`
+  after construction does NOT take effect (the format selector is
+  built in `__init__`). A run that did this silently downloaded
+  format 616 (split, fragmented) instead of 18. Any implementation
+  must assert the actually-downloaded `format_id` from the progress
+  hook / `requested_downloads`, not just the chosen variable.
+- B1 uses only the public API but moves selection semantics to
+  yt-dlp's selector/sorting, and the no-single case needs a fallback
+  extract-only pass to still show the format table.
+- B2 keeps the existing manual selection logic and the format table
+  exactly as-is; it relies on the semi-internal `process_ie_result`.
+  mio's recommendation when this is implemented.
+- **Parallel downloads:** with either variant, solves per video drop
+  2 -> 1, so N parallel downloads solve N times instead of 2N.
+  Sharing one extractor instance across videos was also measured
+  (extract-only, two videos): the second video reuses the cached
+  player (0 player downloads) but still solves once — n/sig values
+  are per-video, so a per-video solve is inherent. Time saved was
+  ~1 s per extra video; not worth serialising extraction for.
