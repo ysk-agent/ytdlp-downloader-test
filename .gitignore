@@ -9,3 +9,5 @@
 __pycache__/
 *.apk
 dist/
+# QuickJS binaries are built by CI from the quickjs-ng sources; never committed.
+/app/src/main/jniLibs/

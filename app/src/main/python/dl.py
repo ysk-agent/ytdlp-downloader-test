@@ -15,6 +15,11 @@ If no single-file format at or below 360p exists, the result status is
 "no_single_360" and the format table shows what was offered instead
 (the split-only case). No PO Token provider is configured: whatever
 YouTube/yt-dlp does in the stock configuration is what gets observed.
+
+v0.1.1: a QuickJS runtime (quickjs-ng, built in CI and bundled via
+jniLibs as libqjs.so) and the yt-dlp-ejs solver package are wired in,
+after an A/B over the phone's own egress (2026-11-28) showed the
+single-file 360p format only appears when both are present.
 """
 
 from __future__ import annotations
@@ -25,13 +30,47 @@ import traceback
 from pathlib import Path
 
 _DL_DIR: Path | None = None
+_QJS_PATH: str | None = None
 
 
-def init(dl_dir: str) -> str:
-    global _DL_DIR
+def init(dl_dir: str, qjs_path: str | None = None) -> str:
+    global _DL_DIR, _QJS_PATH
     _DL_DIR = Path(dl_dir)
     _DL_DIR.mkdir(parents=True, exist_ok=True)
-    return json.dumps({"ok": True, "data": {"dl_dir": str(_DL_DIR)}})
+    _QJS_PATH = qjs_path if qjs_path and Path(qjs_path).is_file() else None
+    return json.dumps(
+        {
+            "ok": True,
+            "data": {
+                "dl_dir": str(_DL_DIR),
+                "js_runtime": _js_runtime_label(),
+                "ejs_package": _ejs_available(),
+            },
+        }
+    )
+
+
+def _ejs_available() -> bool:
+    try:
+        import yt_dlp_ejs  # noqa: F401
+
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _js_runtime_label() -> str:
+    return f"quickjs ({_QJS_PATH})" if _QJS_PATH else "none"
+
+
+def _runtime_params() -> dict:
+    # With a JS runtime AND the yt-dlp-ejs solver scripts, yt-dlp can solve
+    # the n/signature challenges; verified 2026-11-28 (moto-egress A/B):
+    # without them the single-file 360p format (id 18) never appears and
+    # only split formats are offered.
+    if _QJS_PATH:
+        return {"js_runtimes": {"quickjs": {"path": _QJS_PATH}}}
+    return {}
 
 
 class _Logger:
@@ -98,17 +137,28 @@ def download(video_id: str) -> str:
     import yt_dlp
 
     logger = _Logger()
+    logger.info(
+        f"[app] js_runtime={_js_runtime_label()} ejs_package={_ejs_available()}"
+    )
     url = f"https://www.youtube.com/watch?v={video_id}"
     started = time.time()
     base = {
         "video_id": video_id,
         "ytdlp_version": yt_dlp.version.__version__,
+        "js_runtime": _js_runtime_label(),
+        "ejs_package": _ejs_available(),
     }
     _write_progress(video_id, {"status": "extracting", "percent": 0.0})
     try:
         # --- 1. format list -------------------------------------------------
         with yt_dlp.YoutubeDL(
-            {"quiet": True, "logger": logger, "noplaylist": True, "cachedir": False}
+            {
+                "quiet": True,
+                "logger": logger,
+                "noplaylist": True,
+                "cachedir": False,
+                **_runtime_params(),
+            }
         ) as ydl:
             info = ydl.extract_info(url, download=False)
         formats = info.get("formats") or []
@@ -167,6 +217,7 @@ def download(video_id: str) -> str:
                 "logger": logger,
                 "noplaylist": True,
                 "cachedir": False,
+                **_runtime_params(),
                 "format": str(chosen.get("format_id")),
                 "outtmpl": outtmpl,
                 "progress_hooks": [hook],

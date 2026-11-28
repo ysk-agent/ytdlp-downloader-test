@@ -26,7 +26,7 @@ class App : Application() {
             Python.start(AndroidPlatform(this))
         }
         Bridge.init(filesDir.absolutePath)
-        Dl.init(File(filesDir, "downloads"))
+        Dl.init(File(filesDir, "downloads"), applicationInfo.nativeLibraryDir)
         DownloadManager.init(File(filesDir, "downloads"))
     }
 }
@@ -85,11 +85,15 @@ object Dl {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var inited = false
 
-    fun init(dlDir: File) {
+    fun init(dlDir: File, nativeLibDir: String) {
         exec.execute {
             try {
                 dlDir.mkdirs()
-                Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath)
+                // QuickJS ships as a jniLibs "library" (libqjs.so) so it lands
+                // in nativeLibraryDir, the one place Android lets an app
+                // execute a bundled binary from. dl.py checks it exists.
+                val qjsPath = File(nativeLibDir, "libqjs.so").absolutePath
+                Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, qjsPath)
                 inited = true
             } catch (e: Exception) {
                 android.util.Log.e("Dl", "init failed", e)
