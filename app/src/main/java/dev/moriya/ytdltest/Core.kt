@@ -91,9 +91,14 @@ object Dl {
                 dlDir.mkdirs()
                 // Bun ships as a jniLibs "library" (libbun.so) so it lands
                 // in nativeLibraryDir, the one place Android lets an app
-                // execute a bundled binary from. dl.py checks it exists.
-                val bunPath = File(nativeLibDir, "libbun.so").absolutePath
-                android.util.Log.i("Dl", "bun exists=${File(bunPath).exists()} path=$bunPath")
+                // execute a bundled binary from. What dl.py registers as
+                // the JS runtime is the shim (libbunshim.so, same dir):
+                // yt-dlp feeds the solver script to Bun on stdin, and
+                // Bun's stdin entry mode fails on Android, so the shim
+                // spools stdin to a file and runs that instead (it finds
+                // libbun.so next to itself). dl.py checks it exists.
+                val bunPath = File(nativeLibDir, "libbunshim.so").absolutePath
+                android.util.Log.i("Dl", "bun shim exists=${File(bunPath).exists()} path=$bunPath")
                 Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, bunPath)
                 inited = true
             } catch (e: Exception) {

@@ -45,6 +45,14 @@ jobs:
           }
           fetch_abi arm64-v8a aarch64
           fetch_abi x86_64 x64
+          # v0.1.6: install the stdin-spooling shim (see
+          # app/src/main/shim/bunshim.sh) next to libbun.so in both
+          # ABI dirs. Bun's stdin entry mode fails on Android, and
+          # yt-dlp's bun provider always feeds the solver via stdin.
+          for abi in arm64-v8a x86_64; do
+            cp app/src/main/shim/bunshim.sh "app/src/main/jniLibs/$abi/libbunshim.so"
+            chmod +x "app/src/main/jniLibs/$abi/libbunshim.so"
+          done
           ls -la app/src/main/jniLibs/*/libbun.so
           file app/src/main/jniLibs/*/libbun.so
       - name: Decode signing keystore
