@@ -47,6 +47,10 @@ dismiss_anr() {
 adb root || true
 wait_until 15 "adb responsive" adb shell echo ok || true
 adb install -r "$APK" || note_fail "adb install failed"
+# v0.1.8 asks for POST_NOTIFICATIONS on first launch; pre-grant it so
+# the grant dialog does not sit on top of MainActivity and fail the
+# on-top check (the app behind the dialog was working fine).
+adb shell pm grant $PKG android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
 adb logcat -c || true
 
 adb shell am start -n $PKG/.MainActivity
