@@ -33,7 +33,14 @@ data class DlState(
  * Continuous-selection semantics: enqueue() never blocks the UI. At most
  * [maxParallel] downloads run at once -- that number is the only knob,
  * adjustable live from the main screen; the rest wait as QUEUED and
- * start automatically as slots free up. */
+ * start automatically as slots free up.
+ *
+ * UI non-blocking rules (v0.1.7, after continuous selection felt heavy
+ * on device): listeners are notified WITH the changed video id (null =
+ * everything) so screens refresh only the affected row instead of
+ * rebinding the whole list; the progress poller reads only the tail of
+ * each log file; and the cancel-flag file writes/deletes run on a
+ * background IO executor, never on the caller's (UI) thread. */
 object DownloadManager {
     @Volatile var maxParallel: Int = 4
 
@@ -42,7 +49,10 @@ object DownloadManager {
     private val states = LinkedHashMap<String, DlState>()
     private val pending = ArrayDeque<String>()
     private var running = 0
-    private val listeners = mutableListOf<() -> Unit>()
+    private val listeners = mutableListOf<(String?) -> Unit>()
+    private val ioExec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dl-flag-io").apply { isDaemon = true }
+    }
     @Volatile private var dlDir: File? = null
     @Volatile private var pollerStarted = false
 
@@ -59,12 +69,12 @@ object DownloadManager {
         }
     }
 
-    fun addListener(l: () -> Unit) { synchronized(lock) { listeners.add(l) } }
-    fun removeListener(l: () -> Unit) { synchronized(lock) { listeners.remove(l) } }
+    fun addListener(l: (String?) -> Unit) { synchronized(lock) { listeners.add(l) } }
+    fun removeListener(l: (String?) -> Unit) { synchronized(lock) { listeners.remove(l) } }
 
-    private fun notifyListeners() {
+    private fun notifyListeners(changedId: String? = null) {
         val copy = synchronized(lock) { listeners.toList() }
-        main.post { copy.forEach { it() } }
+        main.post { copy.forEach { it(changedId) } }
     }
 
     fun state(videoId: String): DlState? = synchronized(lock) { states[videoId] }
@@ -89,8 +99,10 @@ object DownloadManager {
         }
         // A stale cancel flag from a previous run must not kill this one;
         // dl.py also clears it at start, but the flag is ours to own.
-        dlDir?.let { File(it, "${v.id}.cancel").delete() }
-        notifyListeners()
+        // File IO runs on the IO executor, not the caller's thread.
+        val dir = dlDir
+        if (dir != null) ioExec.execute { File(dir, "${v.id}.cancel").delete() }
+        notifyListeners(v.id)
         pump()
     }
 
@@ -113,8 +125,9 @@ object DownloadManager {
                     changed = true
                 }
                 DlStatus.RUNNING -> {
-                    dlDir?.let {
-                        try { File(it, "$videoId.cancel").writeText("1") } catch (e: Exception) { }
+                    val dir = dlDir
+                    if (dir != null) ioExec.execute {
+                        try { File(dir, "$videoId.cancel").writeText("1") } catch (e: Exception) { }
                     }
                     states[videoId] = cur.copy(phase = "stopping")
                     changed = true
@@ -122,7 +135,7 @@ object DownloadManager {
                 else -> { }
             }
         }
-        if (changed) notifyListeners()
+        if (changed) notifyListeners(videoId)
     }
 
     fun cancelQueued(videoId: String) {
@@ -132,7 +145,7 @@ object DownloadManager {
             pending.remove(videoId)
             states.remove(videoId)
         }
-        notifyListeners()
+        notifyListeners(videoId)
     }
 
     private fun pump() {
@@ -144,14 +157,15 @@ object DownloadManager {
                 states[id] = states[id]!!.copy(status = DlStatus.RUNNING)
                 id
             }
-            notifyListeners()
+            notifyListeners(next)
             startDownload(next)
         }
     }
 
     private fun startDownload(videoId: String) {
         Dl.download(videoId) { root ->
-            dlDir?.let { File(it, "$videoId.cancel").delete() }
+            val dir0 = dlDir
+            if (dir0 != null) ioExec.execute { File(dir0, "$videoId.cancel").delete() }
             val data = root.optJSONObject("data") ?: JSONObject()
             val okFlag = root.optBoolean("ok")
             val prevStarted = synchronized(lock) { states[videoId]?.startedAtMs ?: 0 }
@@ -213,7 +227,7 @@ object DownloadManager {
                 states[videoId] = newState
                 running = (running - 1).coerceAtLeast(0)
             }
-            notifyListeners()
+            notifyListeners(videoId)
             pump()
         }
     }
@@ -235,7 +249,7 @@ object DownloadManager {
         val runningIds = synchronized(lock) {
             states.values.filter { it.status == DlStatus.RUNNING }.map { it.videoId }
         }
-        var changed = false
+        val changedIds = mutableListOf<String>()
         for (id in runningIds) {
             var phase: String? = null
             var percent: Double? = null
@@ -258,15 +272,14 @@ object DownloadManager {
             val lf = File(dir, "$id.log.txt")
             if (lf.exists()) {
                 try {
-                    val text = lf.readText()
-                    liveLog = if (text.length > 12000) text.takeLast(12000) else text
+                    liveLog = readTail(lf, 12000)
                 } catch (e: Exception) { /* best-effort */ }
             }
             if (phase == null && liveLog == null) continue
             synchronized(lock) {
                 val cur = states[id] ?: return@synchronized
                 if (cur.status != DlStatus.RUNNING) return@synchronized
-                states[id] = cur.copy(
+                val next = cur.copy(
                     phase = if (cur.phase == "stopping") "stopping" else phase ?: cur.phase,
                     percent = percent ?: cur.percent,
                     downloadedBytes = if (downloaded > 0) downloaded else cur.downloadedBytes,
@@ -274,9 +287,28 @@ object DownloadManager {
                     speedBps = if (speed > 0) speed else cur.speedBps,
                     log = liveLog ?: cur.log,
                 )
-                changed = true
+                if (next != cur) {
+                    states[id] = next
+                    changedIds.add(id)
+                }
             }
         }
-        if (changed) notifyListeners()
+        for (id in changedIds) notifyListeners(id)
+    }
+
+    /** Reads at most the last [maxChars] characters of [f] without
+     * loading the whole file (the poller runs every 600 ms per running
+     * download; the log files grow to tens of KB). */
+    private fun readTail(f: File, maxChars: Int): String {
+        val len = f.length()
+        if (len == 0L) return ""
+        val bytesToRead = minOf(len, (maxChars * 2).toLong())
+        java.io.RandomAccessFile(f, "r").use { raf ->
+            raf.seek(len - bytesToRead)
+            val buf = ByteArray(bytesToRead.toInt())
+            raf.readFully(buf)
+            val text = String(buf, Charsets.UTF_8)
+            return if (text.length > maxChars) text.takeLast(maxChars) else text
+        }
     }
 }

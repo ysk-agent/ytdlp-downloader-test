@@ -15,7 +15,9 @@ class DetailActivity : AppCompatActivity() {
     private lateinit var resultView: TextView
     private lateinit var logView: TextView
     private lateinit var dlButton: TextView
-    private val listener = { render() }
+    private val listener: (String?) -> Unit = { id ->
+        if (id == null || id == video.id) render()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

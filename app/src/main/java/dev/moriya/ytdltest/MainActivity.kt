@@ -22,7 +22,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var feedAdapter: FeedAdapter
     private var economyIds: List<String> = emptyList()
     private var continuous: Boolean = false
-    private val dlListener = { feedAdapter.notifyDataSetChanged() }
+    // v0.1.7: refresh only the changed row (a null id means everything).
+    // The old listener rebound the whole list on every notification --
+    // with the 600 ms progress poller that saturated the UI thread
+    // while the user was tapping through continuous selection.
+    private val dlListener: (String?) -> Unit = { id ->
+        if (id == null) feedAdapter.notifyDataSetChanged() else feedAdapter.refreshRow(id)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -247,6 +253,12 @@ class MainActivity : AppCompatActivity() {
         fun set(newItems: List<Video>) {
             items = newItems
             notifyDataSetChanged()
+        }
+
+        /** Rebinds the single row for [videoId], if it is in the feed. */
+        fun refreshRow(videoId: String) {
+            val pos = items.indexOfFirst { it.id == videoId }
+            if (pos >= 0) notifyItemChanged(pos)
         }
 
         override fun getItemCount() = items.size
