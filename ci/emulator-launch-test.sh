@@ -22,6 +22,28 @@ wait_until() {
 top_is() { top_activity | grep -q "$PKG/.$1"; }
 pid_alive() { [ -n "$(adb shell pidof $PKG 2>/dev/null | tr -d '\r\n')" ]; }
 
+dismiss_anr() {
+  # A system "isn't responding" dialog (the launcher ANR-ing under
+  # emulator load) would otherwise sit on top of every screenshot and
+  # hijack the UI dump. Tap its "Wait". (Same guard as yt-client's
+  # launch test; the 2026-11-28 first run failed exactly this way --
+  # the app behind the dialog was fully working, feed included.)
+  adb shell uiautomator dump /sdcard/anr_dump.xml >/dev/null 2>&1 || return 0
+  adb pull /sdcard/anr_dump.xml anr_dump.xml >/dev/null 2>&1 || return 0
+  grep -q "isn't responding" anr_dump.xml || return 0
+  local node bounds nums
+  node=$(grep -o 'text="Wait"[^>]*' anr_dump.xml | head -1)
+  bounds=$(echo "$node" | grep -o 'bounds="\[[0-9,]*\]\[[0-9,]*\]"' | head -1)
+  nums=$(echo "$bounds" | grep -o '[0-9]\+')
+  set -- $nums
+  if [ $# -eq 4 ]; then
+    local cx=$(( ($1 + $3) / 2 )) cy=$(( ($2 + $4) / 2 ))
+    echo "ANR dialog detected; tapping 'Wait' at $cx,$cy"
+    adb shell input tap "$cx" "$cy" || true
+    sleep 2
+  fi
+}
+
 adb root || true
 wait_until 15 "adb responsive" adb shell echo ok || true
 adb install -r "$APK" || note_fail "adb install failed"
@@ -35,6 +57,7 @@ wait_until 15 "process alive" pid_alive || note_fail "process dead after MainAct
 # Let the economy feed fetch run; success or a surfaced error both count
 # as the screen working -- what must not happen is a crash or a blank UI.
 sleep 10
+dismiss_anr
 adb exec-out screencap -p > screenshot-main.png 2>/dev/null
 echo "screenshot: screenshot-main.png ($(stat -c%s screenshot-main.png 2>/dev/null) bytes)"
 adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 || true
@@ -50,6 +73,7 @@ wait_until 45 "DetailActivity on top" top_is DetailActivity || true
 top=$(top_activity); echo "top after DetailActivity launch: $top"
 echo "$top" | grep -q "$PKG/.DetailActivity" || note_fail "DetailActivity not top"
 sleep 3
+dismiss_anr
 adb exec-out screencap -p > screenshot-detail.png 2>/dev/null
 echo "screenshot: screenshot-detail.png ($(stat -c%s screenshot-detail.png 2>/dev/null) bytes)"
 
