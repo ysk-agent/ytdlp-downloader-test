@@ -150,3 +150,127 @@ Both 1-pass variants work and download the same format 18. Notes:
   player (0 player downloads) but still solves once — n/sig values
   are per-video, so a per-video solve is inherent. Time saved was
   ~1 s per extra video; not worth serialising extraction for.
+
+---
+
+## Addendum 2 (2026-11-28, mio): v0.1.4 – v0.1.6, Bun on device
+
+Yosuke approved the package measured in Addendum 1 plus two
+restrictions: **1-pass extraction (B2), Bun 1.3.14 as the JS runtime,
+and the tv_samsung player client only**. Shipped as v0.1.4
+(commit `e85442f`): dl.py rewritten around a single extract +
+`process_ie_result`, runtime = official Bun Android build (first
+shipped in Bun 1.3.14, which is also the last Bun version yt-dlp
+2026.11.23 supports) as `libbun.so`, QuickJS removed. APK grew
+29 MB -> 105 MB (the two Bun binaries). Host test (Linux Bun, moto
+egress) passed with exactly one solve. CI run 46103540011 success;
+APK SHA-256 `a7c74e02…`, signer unchanged. The 105 MB APK could not
+be installed over the adb relay (~80 KiB/s, 22 min, empty error);
+Yosuke installed it via Apps Updater.
+
+### v0.1.4 on device: Bun starts, solve dies on stdin mode
+
+First device download failed with "Requested format is not
+available". The persisted log showed Bun launched and
+`[jsc:bun] Solving JS challenges` was attempted, but the Bun
+process died with:
+
+```
+error loading current directory
+error: An internal error occurred (CouldntReadCurrentDirectory)
+```
+
+so the n-challenge solve failed and only image formats remained.
+
+### v0.1.5: a wrong fix (kept for the record)
+
+v0.1.5 (`044c82d`) chdir()ed to the app files dir in dl.init() on
+the theory that the app process CWD was unreadable. It failed
+identically. The theory was wrong; the chdir is still in the code
+(harmless, sane base for relative resolution) but is not a fix.
+
+### Root cause, isolated on device via run-as
+
+With the app installed, running the extracted `libbun.so` under
+`run-as dev.moriya.ytdltest` gave a clean matrix:
+
+| Invocation | Result |
+| --- | --- |
+| `bun --version` | OK (1.3.14) |
+| `bun -e 'console.log(40+2)'` | OK (42) |
+| `bun run <file>` (incl. the provider's exact flags) | OK (42) |
+| `bun run -` (script on stdin), from data dir / files / files/downloads / `/` | **CouldntReadCurrentDirectory, every time** |
+
+Bun 1.3.14's **stdin entry mode** is broken on Android regardless
+of CWD — and stdin mode is exactly how yt-dlp's bun provider
+invokes the runtime (`[bun, '--bun', 'run', opts..., '-']`, script
+piped to stdin; see `yt_dlp/extractor/youtube/jsc/_builtin/bun.py`).
+
+### v0.1.6: stdin-spooling shim
+
+Fix (commit `729c427`): the registered runtime is now a small
+shell shim shipped as `libbunshim.so` next to `libbun.so`
+(source: `app/src/main/shim/bunshim.sh`). It spools stdin to a temp
+file in `BUN_SHIM_TMPDIR` (set by dl.py to the app files dir,
+unique per PID for parallel downloads) and runs `bun run <file>`;
+any invocation whose last argument is not `-` (e.g. `--version`)
+passes through untouched. The shim was verified via run-as before
+release (version passthrough, provider-shaped stdin call, spool
+cleanup). CI run 46114376818 success; APK SHA-256 `bd3a81f9…`,
+signer unchanged; installed via Apps Updater.
+
+### v0.1.6 on device: works, and much faster
+
+Two runs on the store free WiFi (EDION 2.4 GHz):
+
+1. `WfFsQqKHNk4` — extract done **7.7 s** (37 formats), download
+   began, first bytes +9.5 s, then **cancelled by user at +20.5 s;
+   partial file removed**. This is also the first on-device
+   exercise of the v0.1.3 stop button: it works.
+2. `fRP72Mx9niU` — completed. Extract done **9.1 s** (31 formats,
+   exactly one "Solving JS challenges" line), first bytes +13.0 s
+   (includes the site's 2 s mandated sleep), format 18 mp4
+   640x360, 24,037,941 B, transfer 40 s at **578 KiB/s average**
+   (peaks ~1.0–1.5 MiB/s, with two stall-and-recover episodes at
+   42.5% and 84.7% where throughput briefly collapsed to
+   ~9 KiB/s). **Total 51.8 s.**
+
+Against the v0.1.3 device baseline (same class of file, 21.6 MB):
+extraction-to-download-start 48.0 s -> 9.1 s, total 105.8 s ->
+51.8 s. The remaining transfer behaviour (burst ~1 MiB/s, decay,
+occasional stall) is a network/googlevideo property, not the app;
+the range-parallel question is still open and still needs a
+home-WiFi on-device measurement.
+
+Known wart: the log prints `WARNING actual format None != chosen
+18` on the completed run — dl.py's assertion reads the actual
+format from a field that is None in the `process_ie_result`
+return. The downloaded file IS format 18 (result JSON records
+`format_id: 18`, correct single-file mp4); the assertion's data
+source needs fixing, not the selection.
+
+### Upstream context: yt-dlp #16766 (Bun deprecation)
+
+Investigated at Yosuke's request. yt-dlp announcement #16766
+(2026-05, bashonly): Bun support is limited to **1.2.11–1.3.14**
+and deprecated. Floor is a supply-chain concern (Bun <1.2.0 builds
+of ejs ignore the lockfile); ceiling is because Bun was rewritten
+in Rust with heavy LLM dependence and 1.3.14 is the last Zig-built
+release. Newer Bun runs with an "unsupported" warning and no bug
+support; the maintainers reserve the right to drop Bun entirely.
+Our pin (1.3.14) sits exactly at the supported ceiling — best
+possible position for Bun, but Bun is a dead end upstream.
+
+### Direction from Yosuke (2026-11-28)
+
+- **QuickJS is NOT an acceptable fallback.** (It was mio's
+  suggestion after the #16766 investigation; rejected.)
+- **Long-term: replace yt-dlp with an in-house YouTube-only
+  implementation** — YouTube-only is fine and makes it lighter.
+  The parts to reimplement are: Innertube calls (tv_samsung),
+  format selection, JS challenge solving (Bun stays as the engine;
+  with our own harness the stdin invocation problem disappears),
+  and the downloader (ranges/resume/progress). A Bun-hosted
+  TypeScript implementation could also drop Chaquopy/Python
+  entirely, with Bun doubling as app runtime and challenge engine.
+  Not started; recorded here as the agreed direction.
