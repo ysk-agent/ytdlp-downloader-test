@@ -36,6 +36,16 @@ class MainActivity : AppCompatActivity() {
         continuous = prefs.getBoolean("continuous", false)
         DownloadManager.maxParallel = prefs.getInt("max_parallel", 4)
 
+        // The background-download foreground service posts a progress
+        // notification; Android 13+ needs the runtime permission for
+        // it to be visible (the service runs either way).
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Ui.BG)

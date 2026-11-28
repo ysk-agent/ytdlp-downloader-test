@@ -55,9 +55,11 @@ object DownloadManager {
     }
     @Volatile private var dlDir: File? = null
     @Volatile private var pollerStarted = false
+    @Volatile private var appContext: android.content.Context? = null
 
-    fun init(dir: File) {
+    fun init(dir: File, ctx: android.content.Context? = null) {
         dlDir = dir
+        if (ctx != null) appContext = ctx.applicationContext
         if (!pollerStarted) {
             pollerStarted = true
             Thread {
@@ -78,6 +80,52 @@ object DownloadManager {
     }
 
     fun state(videoId: String): DlState? = synchronized(lock) { states[videoId] }
+
+    /** True while anything is queued or running (drives the
+     * foreground service's lifetime). */
+    fun hasActive(): Boolean = synchronized(lock) {
+        states.values.any { it.status == DlStatus.QUEUED || it.status == DlStatus.RUNNING }
+    }
+
+    /** (running, queued) counts for the service notification. */
+    fun activeCounts(): Pair<Int, Int> = synchronized(lock) {
+        var r = 0; var q = 0
+        for (s in states.values) {
+            when (s.status) {
+                DlStatus.RUNNING -> r++
+                DlStatus.QUEUED -> q++
+                else -> { }
+            }
+        }
+        r to q
+    }
+
+    /** Byte-weighted progress across running downloads, or null when
+     * no running download knows its total size yet. */
+    fun aggregatePercent(): Double? = synchronized(lock) {
+        var dl = 0L; var tot = 0L
+        for (s in states.values) {
+            if (s.status == DlStatus.RUNNING && s.totalBytes > 0) {
+                dl += s.downloadedBytes; tot += s.totalBytes
+            }
+        }
+        if (tot > 0) dl * 100.0 / tot else null
+    }
+
+    /** Starts the foreground service if downloads are active. Called
+     * from enqueue/pump, i.e. always while the app is in the
+     * foreground (Android 12+ forbids FGS starts from the background;
+     * downloads here are only ever started by user interaction). The
+     * service stops itself when the queue drains. */
+    private fun ensureService() {
+        val ctx = appContext ?: return
+        if (!hasActive()) return
+        try {
+            androidx.core.content.ContextCompat.startForegroundService(
+                ctx, android.content.Intent(ctx, DownloadService::class.java)
+            )
+        } catch (e: Exception) { /* best-effort: downloads still run in-process */ }
+    }
 
     fun applyMaxParallel(n: Int) {
         synchronized(lock) { maxParallel = n.coerceIn(1, 16) }
@@ -104,6 +152,7 @@ object DownloadManager {
         if (dir != null) ioExec.execute { File(dir, "${v.id}.cancel").delete() }
         notifyListeners(v.id)
         pump()
+        ensureService()
     }
 
     /** Stop a queued or running download (Yosuke's request, 2026-11-28).

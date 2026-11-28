@@ -27,7 +27,7 @@ class App : Application() {
         }
         Bridge.init(filesDir.absolutePath)
         Dl.init(File(filesDir, "downloads"), applicationInfo.nativeLibraryDir)
-        DownloadManager.init(File(filesDir, "downloads"))
+        DownloadManager.init(File(filesDir, "downloads"), this)
     }
 }
 
