@@ -12,8 +12,8 @@ android {
         applicationId 'dev.moriya.ytdltest'
         minSdk 26
         targetSdk 35
-        versionCode 4
-        versionName '0.1.3'
+        versionCode 5
+        versionName '0.1.4'
         buildConfigField 'String', 'YTDLP_VERSION', '"2026.11.23"'
         ndk {
             // arm64 for real phones, x86_64 for the CI emulator.
@@ -61,8 +61,8 @@ android {
     // to nativeLibraryDir at install time as real files. The modern
     // default (stored uncompressed, mapped straight from the APK) leaves
     // no file on disk, which is fine for dlopen but not for executing
-    // libqjs.so as a process -- v0.1.1 shipped that way and dl.py found
-    // no runtime on device.
+    // libbun.so as a process -- v0.1.1 shipped that way (with libqjs.so)
+    // and dl.py found no runtime on device.
     packagingOptions {
         jniLibs {
             useLegacyPackaging = true

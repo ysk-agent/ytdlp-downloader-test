@@ -25,35 +25,28 @@ jobs:
             yes | "$SDKMANAGER" --licenses > /dev/null || true
             "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
           fi
-      - name: Build QuickJS (quickjs-ng) for Android into jniLibs
+      - name: Fetch Bun for Android into jniLibs
         run: |
-          QJS_VER=0.18.0
-          curl -sL "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v${QJS_VER}.tar.gz" -o /tmp/qjsng.tar.gz
-          tar -xzf /tmp/qjsng.tar.gz -C /tmp
-          SRC="/tmp/quickjs-${QJS_VER}"
-          if [ -n "$ANDROID_NDK_HOME" ]; then NDK="$ANDROID_NDK_HOME";
-          else NDK="$ANDROID_HOME/ndk/$(ls "$ANDROID_HOME/ndk" | sort -V | tail -1)"; fi
-          echo "Using NDK: $NDK"
-          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          # The tarball ships gen/repl.c and gen/standalone.c pre-generated,
-          # so a single clang invocation per ABI produces the full qjs binary.
-          # It is named libqjs.so so Gradle packages it into nativeLibraryDir,
-          # the only app-writable-adjacent location Android allows exec from.
-          build_abi() {
-            mkdir -p "app/src/main/jniLibs/$2"
-            "$TC/$1" -O2 -D_GNU_SOURCE -I"$SRC" \
-              -o "app/src/main/jniLibs/$2/libqjs.so" \
-              "$SRC/qjs.c" "$SRC/gen/repl.c" "$SRC/gen/standalone.c" \
-              "$SRC/quickjs.c" "$SRC/libregexp.c" "$SRC/libunicode.c" \
-              "$SRC/dtoa.c" "$SRC/quickjs-libc.c" \
-              -lm
-          # No -lpthread/-ldl: on Android both live inside Bionic libc and
-          # the NDK linker has no separate stubs for them.
+          # v0.1.4: the JS runtime is Bun, using the official Android
+          # builds (PIE binaries linked against Bionic). Pinned to
+          # 1.3.14: the first release shipping Android binaries AND the
+          # last Bun version yt-dlp 2026.11.23 supports. The binary is
+          # named libbun.so so Gradle packages it into nativeLibraryDir,
+          # the only app-writable-adjacent location Android allows exec
+          # from. (Previously this step cross-built quickjs-ng as
+          # libqjs.so; QuickJS is gone from the app as of v0.1.4.)
+          BUN_VER=1.3.14
+          fetch_abi() {
+            curl -sL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VER}/bun-linux-$2-android.zip" -o /tmp/bun.zip
+            rm -rf /tmp/bunext && unzip -o /tmp/bun.zip -d /tmp/bunext > /dev/null
+            mkdir -p "app/src/main/jniLibs/$1"
+            cp "/tmp/bunext/bun-linux-$2-android/bun" "app/src/main/jniLibs/$1/libbun.so"
+            chmod +x "app/src/main/jniLibs/$1/libbun.so"
           }
-          build_abi aarch64-linux-android26-clang arm64-v8a
-          build_abi x86_64-linux-android26-clang x86_64
-          ls -la app/src/main/jniLibs/*/libqjs.so
-          file app/src/main/jniLibs/*/libqjs.so
+          fetch_abi arm64-v8a aarch64
+          fetch_abi x86_64 x64
+          ls -la app/src/main/jniLibs/*/libbun.so
+          file app/src/main/jniLibs/*/libbun.so
       - name: Decode signing keystore
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}

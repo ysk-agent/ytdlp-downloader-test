@@ -89,12 +89,12 @@ object Dl {
         exec.execute {
             try {
                 dlDir.mkdirs()
-                // QuickJS ships as a jniLibs "library" (libqjs.so) so it lands
+                // Bun ships as a jniLibs "library" (libbun.so) so it lands
                 // in nativeLibraryDir, the one place Android lets an app
                 // execute a bundled binary from. dl.py checks it exists.
-                val qjsPath = File(nativeLibDir, "libqjs.so").absolutePath
-                android.util.Log.i("Dl", "qjs exists=${File(qjsPath).exists()} path=$qjsPath")
-                Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, qjsPath)
+                val bunPath = File(nativeLibDir, "libbun.so").absolutePath
+                android.util.Log.i("Dl", "bun exists=${File(bunPath).exists()} path=$bunPath")
+                Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, bunPath)
                 inited = true
             } catch (e: Exception) {
                 android.util.Log.e("Dl", "init failed", e)

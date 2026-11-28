@@ -4,8 +4,9 @@ One public entry point, download(video_id), which:
   1. fetches the format list (extract_info, download=False),
   2. picks the best single-file format (video+audio in one file) at or
      below 360p -- no ffmpeg is present, so split formats cannot merge,
-  3. downloads that one format, reporting progress to a per-video JSON
-     file that the Kotlin side polls,
+  3. downloads that one format from the SAME extraction (see v0.1.4
+     below), reporting progress to a per-video JSON file that the
+     Kotlin side polls,
   4. returns a JSON string describing exactly what happened, including
      the full format table, the yt-dlp log lines, and -- on failure --
      the complete traceback. Observation is the point of this app, so
@@ -28,24 +29,52 @@ and the log is streamed live to <video_id>.log.txt with [app +Xs]
 phase markers, because the start-up phase (extraction + JS challenge
 solving) is slow and was previously a black box. The final result JSON
 is also persisted to <video_id>.result.json for post-mortem reading.
+
+v0.1.4 (Yosuke, 2026-11-28): three speed changes, each measured first
+on the VM over the phone's egress (see the reports/ addendum):
+  * ONE extraction pass. Previously extract_info ran twice (format
+    list, then download), solving the JS challenges twice. Now the
+    download reuses the extracted info via process_ie_result on a
+    copy whose format list is trimmed to the chosen format. (Setting
+    params["format"] after construction does NOT work -- the format
+    selector is built in __init__; a run that tried it silently
+    downloaded a split format instead of the chosen single file.)
+  * The JS runtime is Bun (official Android build, pinned to 1.3.14 --
+    the first release with Android binaries and the last version this
+    yt-dlp supports) instead of QuickJS: the challenge-solve segment
+    measured ~7.9 s under QuickJS and ~0.03 s under Bun on the VM.
+    Bun ships via jniLibs as libbun.so, like libqjs.so did.
+  * Extraction uses only the tv_samsung player client, which is where
+    the single-file format 18 comes from; the visionos client added
+    ~4 s and only HLS variants. The format table therefore lists
+    ~31 formats instead of ~49.
 """
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import time
 import traceback
 from pathlib import Path
 
 _DL_DIR: Path | None = None
-_QJS_PATH: str | None = None
+_BUN_PATH: str | None = None
 
 
-def init(dl_dir: str, qjs_path: str | None = None) -> str:
-    global _DL_DIR, _QJS_PATH
+def init(dl_dir: str, bun_path: str | None = None) -> str:
+    global _DL_DIR, _BUN_PATH
     _DL_DIR = Path(dl_dir)
     _DL_DIR.mkdir(parents=True, exist_ok=True)
-    _QJS_PATH = qjs_path if qjs_path and Path(qjs_path).is_file() else None
+    _BUN_PATH = bun_path if bun_path and Path(bun_path).is_file() else None
+    if _BUN_PATH:
+        # Bun expects a writable HOME / cache dir; the app process
+        # environment has neither set to an app-writable location, so
+        # point both at the app's files dir (dl_dir's parent).
+        files_dir = str(_DL_DIR.parent)
+        os.environ.setdefault("HOME", files_dir)
+        os.environ.setdefault("XDG_CACHE_HOME", files_dir)
     return json.dumps(
         {
             "ok": True,
@@ -68,7 +97,7 @@ def _ejs_available() -> bool:
 
 
 def _js_runtime_label() -> str:
-    return f"quickjs ({_QJS_PATH})" if _QJS_PATH else "none"
+    return f"bun ({_BUN_PATH})" if _BUN_PATH else "none"
 
 
 def _runtime_params() -> dict:
@@ -76,8 +105,8 @@ def _runtime_params() -> dict:
     # the n/signature challenges; verified 2026-11-28 (moto-egress A/B):
     # without them the single-file 360p format (id 18) never appears and
     # only split formats are offered.
-    if _QJS_PATH:
-        return {"js_runtimes": {"quickjs": {"path": _QJS_PATH}}}
+    if _BUN_PATH:
+        return {"js_runtimes": {"bun": {"path": _BUN_PATH}}}
     return {}
 
 
@@ -231,89 +260,39 @@ def download(video_id: str) -> str:
         f"start js_runtime={_js_runtime_label()} ejs_package={_ejs_available()}"
     )
     _write_progress(video_id, {"status": "extracting", "percent": 0.0})
+
+    first_bytes_logged = False
+
+    def hook(d):
+        nonlocal first_bytes_logged
+        if _cancel_requested(video_id):
+            raise _Cancelled()
+        if d.get("status") == "downloading":
+            if not first_bytes_logged:
+                first_bytes_logged = True
+                logger.app("phase=download first bytes received")
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            done = d.get("downloaded_bytes") or 0
+            _write_progress(
+                video_id,
+                {
+                    "status": "downloading",
+                    "percent": (100.0 * done / total) if total else 0.0,
+                    "downloaded_bytes": done,
+                    "total_bytes": total,
+                    "speed": d.get("speed"),
+                    "eta": d.get("eta"),
+                },
+            )
+        elif d.get("status") == "finished":
+            _write_progress(video_id, {"status": "finished", "percent": 100.0})
+
     try:
-        # --- 1. format list -------------------------------------------------
+        # --- one extraction, then download from that same info -------------
         # NOTE: extraction cannot be interrupted cooperatively (yt-dlp
         # offers no hook there), so a cancel requested during this phase
         # takes effect as soon as extraction returns.
         logger.app("phase=extract begin (format list + JS challenge solving)")
-        with yt_dlp.YoutubeDL(
-            {
-                "quiet": True,
-                "logger": logger,
-                "noplaylist": True,
-                "cachedir": False,
-                **_runtime_params(),
-            }
-        ) as ydl:
-            info = ydl.extract_info(url, download=False)
-        formats = info.get("formats") or []
-        base["title"] = info.get("title")
-        base["formats_table"] = _fmt_table(formats)
-        base["format_count"] = len(formats)
-        logger.app(
-            f"phase=extract done formats={len(formats)} "
-            f"title={info.get('title')!r}"
-        )
-        if _cancel_requested(video_id):
-            return cancelled_result()
-
-        # --- 2. pick a single-file format at or below 360p ------------------
-        singles = _single_file_candidates(formats)
-        le360 = [f for f in singles if (f.get("height") or 99999) <= 360]
-        if not le360:
-            base["status"] = "no_single_360"
-            base["single_file_count"] = len(singles)
-            base["elapsed_sec"] = round(time.time() - started, 2)
-            base["log"] = "\n".join(logger.lines[-200:])
-            _write_progress(video_id, {"status": "no_single_360", "percent": 0.0})
-            return finish({"ok": True, "data": base})
-        chosen = max(
-            le360,
-            key=lambda f: (
-                f.get("height") or 0,
-                1 if f.get("ext") == "mp4" else 0,
-                f.get("tbr") or 0,
-            ),
-        )
-        base["format_id"] = str(chosen.get("format_id"))
-        base["ext"] = chosen.get("ext")
-        base["height"] = chosen.get("height")
-        base["width"] = chosen.get("width")
-        base["vcodec"] = chosen.get("vcodec")
-        base["acodec"] = chosen.get("acodec")
-
-        # --- 3. download that one format ------------------------------------
-        first_bytes_logged = False
-
-        def hook(d):
-            nonlocal first_bytes_logged
-            if _cancel_requested(video_id):
-                raise _Cancelled()
-            if d.get("status") == "downloading":
-                if not first_bytes_logged:
-                    first_bytes_logged = True
-                    logger.app("phase=download first bytes received")
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                done = d.get("downloaded_bytes") or 0
-                _write_progress(
-                    video_id,
-                    {
-                        "status": "downloading",
-                        "percent": (100.0 * done / total) if total else 0.0,
-                        "downloaded_bytes": done,
-                        "total_bytes": total,
-                        "speed": d.get("speed"),
-                        "eta": d.get("eta"),
-                    },
-                )
-            elif d.get("status") == "finished":
-                _write_progress(video_id, {"status": "finished", "percent": 100.0})
-
-        logger.app(
-            f"phase=download begin format={chosen.get('format_id')} "
-            f"ext={chosen.get('ext')} {chosen.get('width')}x{chosen.get('height')}"
-        )
         outtmpl = str(_DL_DIR / f"{video_id}.%(ext)s")
         with yt_dlp.YoutubeDL(
             {
@@ -322,18 +301,83 @@ def download(video_id: str) -> str:
                 "noplaylist": True,
                 "cachedir": False,
                 **_runtime_params(),
-                "format": str(chosen.get("format_id")),
+                "extractor_args": {
+                    "youtube": {"player_client": ["tv_samsung"]},
+                },
                 "outtmpl": outtmpl,
                 "progress_hooks": [hook],
                 "socket_timeout": 30,
                 "retries": 3,
             }
         ) as ydl:
-            info2 = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(url, download=False)
+            formats = info.get("formats") or []
+            base["title"] = info.get("title")
+            base["formats_table"] = _fmt_table(formats)
+            base["format_count"] = len(formats)
+            logger.app(
+                f"phase=extract done formats={len(formats)} "
+                f"title={info.get('title')!r}"
+            )
+            if _cancel_requested(video_id):
+                return cancelled_result()
+
+            # --- pick a single-file format at or below 360p ----------------
+            singles = _single_file_candidates(formats)
+            le360 = [f for f in singles if (f.get("height") or 99999) <= 360]
+            if not le360:
+                base["status"] = "no_single_360"
+                base["single_file_count"] = len(singles)
+                base["elapsed_sec"] = round(time.time() - started, 2)
+                base["log"] = "\n".join(logger.lines[-200:])
+                _write_progress(
+                    video_id, {"status": "no_single_360", "percent": 0.0}
+                )
+                return finish({"ok": True, "data": base})
+            chosen = max(
+                le360,
+                key=lambda f: (
+                    f.get("height") or 0,
+                    1 if f.get("ext") == "mp4" else 0,
+                    f.get("tbr") or 0,
+                ),
+            )
+            base["format_id"] = str(chosen.get("format_id"))
+            base["ext"] = chosen.get("ext")
+            base["height"] = chosen.get("height")
+            base["width"] = chosen.get("width")
+            base["vcodec"] = chosen.get("vcodec")
+            base["acodec"] = chosen.get("acodec")
+
+            # --- download that one format from the extracted info ---------
+            # process_ie_result on a copy trimmed to the chosen format:
+            # no second extraction, no second challenge solve. The
+            # actually-downloaded format is asserted from
+            # requested_downloads below (see the v0.1.4 note above for
+            # why params["format"] cannot be trusted here).
+            logger.app(
+                f"phase=download begin format={chosen.get('format_id')} "
+                f"ext={chosen.get('ext')} "
+                f"{chosen.get('width')}x{chosen.get('height')}"
+            )
+            dl_info = copy.deepcopy(info)
+            dl_info["formats"] = [chosen]
+            dl_info.pop("requested_formats", None)
+            dl_info.pop("requested_downloads", None)
+            info2 = ydl.process_ie_result(dl_info, download=True)
+        req = (info2 or {}).get("requested_downloads") or []
+        if req:
+            actual = str(req[0].get("format_id"))
+            if actual != base["format_id"]:
+                logger.app(
+                    f"WARNING actual format {actual} != chosen "
+                    f"{base['format_id']}"
+                )
+                base["format_id_actual"] = actual
         if _cancel_requested(video_id):
             # Cancel landed after the transfer finished: honour it and
             # drop the completed file rather than reporting success.
-            req0 = ((info2 or {}).get("requested_downloads") or [{}])[0]
+            req0 = req[0] if req else {}
             fp = req0.get("filepath")
             if fp:
                 try:
@@ -343,7 +387,6 @@ def download(video_id: str) -> str:
             return cancelled_result()
         elapsed = time.time() - started
         path = None
-        req = (info2 or {}).get("requested_downloads") or []
         if req and req[0].get("filepath"):
             path = req[0]["filepath"]
         if path is None:
