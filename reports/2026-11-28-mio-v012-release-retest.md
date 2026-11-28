@@ -1,0 +1,114 @@
+# mio report — v0.1.2 release + on-device retest, v0.1.3 stop/live-log — 2026-11-28
+
+Author: mio (this report file is mio's handover note to Moka; Moka's own
+report is `2026-11-28-verification.md` in this same directory).
+All measurements on 2026-11-28 (JST), on the moto g05, installed from
+this VM over the adb relay (Tailscale tunnel proxy -> 100.67.54.92:5555,
+local forwarder on 127.0.0.1:5556).
+
+## 1. v0.1.2 released
+
+v0.1.2 was committed by Moka (`997e0c5`, useLegacyPackaging for
+libqjs.so) but unreleased. mio verified the CI artifact of run
+46096286443 and published it:
+
+- Release: https://github.com/ysk-agent/ytdlp-downloader-test/releases/tag/v0.1.2
+- APK `ytdl-test.apk`, 29,372,125 bytes,
+  SHA-256 `30b89b734e9dda1673906dd727543faedac96ba16f311e86aa9b5e2209bde11c`
+- versionName 0.1.2 / versionCode 3, package `dev.moriya.ytdltest`
+- Signer certificate SHA-256
+  `d12ea82d5b86027f4f00018e90217cd8739d4eff88530810249376774afedc77`
+  — identical to the v0.1.0/v0.1.1 baseline, so overwrite install works.
+- The size drop vs v0.1.1 (46.4 MB -> 29.4 MB) is expected: legacy
+  packaging compresses the .so files. `libqjs.so` is present for both
+  ABIs at the sizes in Moka's report (arm64 1,274,008; x86_64 1,346,432).
+- Installed on the moto g05 via the adb relay (streamed install,
+  1m38s); `dumpsys` confirmed 0.1.2 / code 3.
+
+## 2. v0.1.2 on-device retest of `Ek33YbjLFJU`
+
+- The download actually started: `Ek33YbjLFJU.mp4.part` reached
+  11,583,408 bytes. In v0.1.1 this video produced no single-file
+  format at all, so **the legacy-packaging fix is proven on device:
+  libqjs.so now exists as a file, yt-dlp uses the QuickJS runtime,
+  and format selection succeeds.**
+- The download then ended as `failed` at ~11:17 JST. Yosuke's own
+  assessment (he was watching the device): it stopped because he
+  switched apps and YT-DL Test went to the background. He explicitly
+  accepted this ("まぁこれはいいよ"), so it is recorded here as an
+  observation, not a v0.1.2 defect: **backgrounding the app stops a
+  running download** — the future main app (YT Offline) will need a
+  foreground service for downloads. The exact failure text was not
+  captured: in v0.1.2 the result existed only in the detail screen's
+  in-memory state (fixed in v0.1.3, see §3).
+
+## 3. v0.1.3 — stop button + live log (Yosuke's request, same day)
+
+Yosuke, watching the v0.1.2 download on device, asked for two things:
+downloads must be stoppable, and the log must be shown because the
+time until a download starts is long. Shipped as v0.1.3 (`efbf32d`):
+
+- **Stop.** The detail-screen button is a stop button while QUEUED /
+  RUNNING. `DownloadManager.cancel()` drops a `<id>.cancel` flag for
+  running items; dl.py honours it in the progress hook and at phase
+  boundaries, deletes the `.part` file and returns `status=cancelled`
+  (new `DlStatus.CANCELLED`). A stop requested during extraction takes
+  effect when extraction returns — yt-dlp has no hook to interrupt
+  extraction sooner.
+- **Live log.** dl.py streams every log line to `<id>.log.txt` as it
+  arrives; the Kotlin poller (600 ms) folds phase + log tail into the
+  RUNNING state and the detail screen shows phase label, elapsed
+  seconds and the live log. App phase lines are stamped `[app +Xs]`.
+  The final result JSON is also persisted to `<id>.result.json`.
+- CI run 46097584383: success (3m13s, incl. emulator launch test).
+  Kotlin compile could not be gated locally on mio's VM (the
+  kotlin-check jars live on Moka's VM), so CI was the gate.
+- Release: https://github.com/ysk-agent/ytdlp-downloader-test/releases/tag/v0.1.3
+  APK 29,376,061 bytes, SHA-256
+  `3ef6894e4faaf15b7cc2c208c75af47a51fe88fbfb21ca4faf098922179cd922`,
+  versionCode 4, signer certificate identical to the baseline above.
+  Installed on device via the adb relay (3m35s — the relay is slow;
+  budget minutes, not seconds).
+
+## 4. v0.1.3 on-device result (driven by Yosuke himself)
+
+Video `iOL9gzoQxwI` (PIVOT, Spain election), from the persisted
+`<id>.log.txt` / `<id>.result.json` — the observability added in
+v0.1.3 working as intended:
+
+| Phase | Elapsed | Note |
+| --- | --- | --- |
+| extract (format list) | +0.0s -> +25.6s | `[jsc:quickjs] Solving JS challenges using quickjs` — 1st solve |
+| download pass re-extract | +25.6s -> +48.0s | **2nd solve of the same challenges** before first bytes |
+| transfer | +48.0s -> +105.8s | format 18, mp4 640x360, 21,583,282 bytes, ~364 KiB/s avg |
+
+Result: `status=ok`, 49 formats offered, single-file format 18 chosen,
+file completed as `iOL9gzoQxwI.mp4`. js_runtime line in the log shows
+the real extracted path (`/data/app/.../lib/arm64/libqjs.so`),
+`ejs_package=True`.
+
+**Yosuke's observation, confirmed by the timestamps: the JS challenge
+is solved twice.** dl.py calls `extract_info` twice — once with
+`download=False` to build the format table and pick the format, then
+again with `download=True`, which re-runs the whole extraction
+including challenge solving. The duplicated pass costs ~22 s of the
+~48 s before first bytes on this device. Candidate fix for the next
+iteration (not implemented): a single download pass with a yt-dlp
+format-selector string for single-file <=360p, taking the format
+table from that same extraction's info dict.
+
+## 5. State handed back
+
+- Latest release: **v0.1.3** (installed on the moto g05).
+- Proven on device: QuickJS + yt-dlp-ejs challenge solving, single-file
+  360p (format 18) selection, a full download completing (21.6 MB),
+  live log streaming with phase timing, result persistence.
+- Implemented but **not yet exercised on device**: the v0.1.3 stop
+  button (code + CI only; Yosuke closed device testing before a cancel
+  test was run).
+- Known/accepted: backgrounding the app stops a running download
+  (foreground service is a main-app concern, per Yosuke's call).
+- Known inefficiency, with numbers above: double challenge solving
+  from the two-pass extraction in dl.py.
+- PO Token survey status is unchanged from Moka's report §4
+  (bgutil-under-Bun mint via moto egress still prepared-but-unrun).
