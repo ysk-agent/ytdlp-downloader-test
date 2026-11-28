@@ -162,7 +162,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stepParallel(delta: Int) {
         val n = (DownloadManager.maxParallel + delta).coerceIn(1, 16)
-        DownloadManager.setMaxParallel(n)
+        DownloadManager.applyMaxParallel(n)
         getSharedPreferences("settings", 0).edit().putInt("max_parallel", n).apply()
         parallelValue.text = "$n"
     }

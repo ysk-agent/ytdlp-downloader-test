@@ -67,7 +67,7 @@ object DownloadManager {
 
     fun state(videoId: String): DlState? = synchronized(lock) { states[videoId] }
 
-    fun setMaxParallel(n: Int) {
+    fun applyMaxParallel(n: Int) {
         synchronized(lock) { maxParallel = n.coerceIn(1, 16) }
         pump()
         notifyListeners()
