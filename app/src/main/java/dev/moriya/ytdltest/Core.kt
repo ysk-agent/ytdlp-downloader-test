@@ -93,6 +93,7 @@ object Dl {
                 // in nativeLibraryDir, the one place Android lets an app
                 // execute a bundled binary from. dl.py checks it exists.
                 val qjsPath = File(nativeLibDir, "libqjs.so").absolutePath
+                android.util.Log.i("Dl", "qjs exists=${File(qjsPath).exists()} path=$qjsPath")
                 Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, qjsPath)
                 inited = true
             } catch (e: Exception) {
