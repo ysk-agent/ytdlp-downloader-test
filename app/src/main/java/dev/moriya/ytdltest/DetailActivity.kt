@@ -64,7 +64,14 @@ class DetailActivity : AppCompatActivity() {
 
         dlButton = Ui.chip(this, "ダウンロード", true).apply {
             setPadding(dp(20), dp(10), dp(20), dp(10))
-            setOnClickListener { DownloadManager.enqueue(video) }
+            setOnClickListener {
+                // While queued/running the button is the stop button;
+                // in every terminal state it (re)starts the download.
+                when (DownloadManager.state(video.id)?.status) {
+                    DlStatus.QUEUED, DlStatus.RUNNING -> DownloadManager.cancel(video.id)
+                    else -> DownloadManager.enqueue(video)
+                }
+            }
         }
         col.addView(dlButton, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -110,17 +117,38 @@ class DetailActivity : AppCompatActivity() {
             }
             DlStatus.QUEUED -> {
                 statusView.text = "待機中"
-                dlButton.text = "待機中…"
+                dlButton.text = "停止"
             }
             DlStatus.RUNNING -> {
-                statusView.text = "ダウンロード中 ${"%.0f".format(st.percent)}%"
+                val phaseLabel = when (st.phase) {
+                    "extracting" -> "開始処理中（フォーマット取得・チャレンジ解決）"
+                    "downloading" -> "ダウンロード中"
+                    "finished" -> "仕上げ中"
+                    "stopping" -> "停止中…"
+                    else -> "処理中"
+                }
+                statusView.text = "$phaseLabel ${"%.0f".format(st.percent)}%" +
+                    if (st.startedAtMs > 0) {
+                        "（経過 ${((System.currentTimeMillis() - st.startedAtMs) / 1000)} 秒）"
+                    } else ""
                 resultView.text = buildString {
                     if (st.totalBytes > 0) {
                         append("${Ui.fmtBytes(st.downloadedBytes)} / ${Ui.fmtBytes(st.totalBytes)}\n")
                     }
                     append("速度：${Ui.fmtSpeed(st.speedBps)}")
                 }
-                dlButton.text = "ダウンロード中…"
+                // Live log: dl.py streams it during the whole run, so the
+                // slow start-up phase is no longer a black box.
+                logView.text = if (!st.log.isNullOrBlank()) {
+                    "--- yt-dlp ログ（ライブ） ---\n" + st.log
+                } else ""
+                dlButton.text = if (st.phase == "stopping") "停止中…" else "停止"
+            }
+            DlStatus.CANCELLED -> {
+                statusView.text = "停止しました"
+                resultView.text = "所要時間：${"%.1f".format(st.elapsedSec)} 秒（停止まで）"
+                logView.text = sections(st)
+                dlButton.text = "再試行"
             }
             DlStatus.DONE -> {
                 statusView.text = "完了"

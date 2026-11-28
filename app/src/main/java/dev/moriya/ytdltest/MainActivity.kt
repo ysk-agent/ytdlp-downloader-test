@@ -225,7 +225,8 @@ class MainActivity : AppCompatActivity() {
         }
         when (DownloadManager.state(v.id)?.status) {
             DlStatus.QUEUED -> DownloadManager.cancelQueued(v.id)
-            DlStatus.RUNNING, DlStatus.DONE, DlStatus.FAILED, DlStatus.NO_SINGLE ->
+            DlStatus.RUNNING, DlStatus.DONE, DlStatus.FAILED, DlStatus.NO_SINGLE,
+            DlStatus.CANCELLED ->
                 openDetail(v)
             null -> DownloadManager.enqueue(v)
         }
@@ -300,13 +301,14 @@ class MainActivity : AppCompatActivity() {
                 DlStatus.DONE -> "完了：${st.formatLabel} / ${Ui.fmtBytes(st.filesize)}"
                 DlStatus.FAILED -> "失敗（タップで詳細）"
                 DlStatus.NO_SINGLE -> "単一ファイル形式なし（タップで詳細）"
+                DlStatus.CANCELLED -> "停止済み（タップで詳細）"
             }
             holder.dl.setTextColor(
                 when (st?.status) {
                     DlStatus.DONE -> Ui.OK
                     DlStatus.FAILED, DlStatus.NO_SINGLE -> Ui.NG
                     DlStatus.RUNNING, DlStatus.QUEUED -> Ui.ACCENT
-                    null -> Ui.MUTED
+                    null, DlStatus.CANCELLED -> Ui.MUTED
                 }
             )
             holder.root.setOnClickListener { onRowTap(v) }

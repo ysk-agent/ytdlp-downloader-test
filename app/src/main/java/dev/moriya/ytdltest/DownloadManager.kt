@@ -5,12 +5,14 @@ import android.os.Looper
 import org.json.JSONObject
 import java.io.File
 
-enum class DlStatus { QUEUED, RUNNING, DONE, FAILED, NO_SINGLE }
+enum class DlStatus { QUEUED, RUNNING, DONE, FAILED, NO_SINGLE, CANCELLED }
 
 data class DlState(
     val videoId: String,
     val status: DlStatus,
     val percent: Double = 0.0,
+    val phase: String? = null,
+    val startedAtMs: Long = 0,
     val downloadedBytes: Long = 0,
     val totalBytes: Long = 0,
     val speedBps: Double = 0.0,
@@ -79,11 +81,48 @@ object DownloadManager {
             if (cur != null && cur.status in
                 setOf(DlStatus.QUEUED, DlStatus.RUNNING, DlStatus.DONE)
             ) return
-            states[v.id] = DlState(v.id, DlStatus.QUEUED, title = v.title)
+            states[v.id] = DlState(
+                v.id, DlStatus.QUEUED, title = v.title,
+                startedAtMs = System.currentTimeMillis(),
+            )
             pending.addLast(v.id)
         }
+        // A stale cancel flag from a previous run must not kill this one;
+        // dl.py also clears it at start, but the flag is ours to own.
+        dlDir?.let { File(it, "${v.id}.cancel").delete() }
         notifyListeners()
         pump()
+    }
+
+    /** Stop a queued or running download (Yosuke's request, 2026-11-28).
+     * Queued items are dropped at once. Running items are stopped
+     * cooperatively: dl.py polls the <id>.cancel flag in its progress
+     * hook and at phase boundaries, deletes the .part file and returns
+     * status "cancelled"; until that lands the state stays RUNNING with
+     * phase "stopping" so the UI can show the stop is in flight. A stop
+     * requested during the extraction phase takes effect when extraction
+     * returns -- yt-dlp offers no hook to interrupt it sooner. */
+    fun cancel(videoId: String) {
+        var changed = false
+        synchronized(lock) {
+            val cur = states[videoId] ?: return
+            when (cur.status) {
+                DlStatus.QUEUED -> {
+                    pending.remove(videoId)
+                    states[videoId] = cur.copy(status = DlStatus.CANCELLED)
+                    changed = true
+                }
+                DlStatus.RUNNING -> {
+                    dlDir?.let {
+                        try { File(it, "$videoId.cancel").writeText("1") } catch (e: Exception) { }
+                    }
+                    states[videoId] = cur.copy(phase = "stopping")
+                    changed = true
+                }
+                else -> { }
+            }
+        }
+        if (changed) notifyListeners()
     }
 
     fun cancelQueued(videoId: String) {
@@ -112,13 +151,25 @@ object DownloadManager {
 
     private fun startDownload(videoId: String) {
         Dl.download(videoId) { root ->
+            dlDir?.let { File(it, "$videoId.cancel").delete() }
             val data = root.optJSONObject("data") ?: JSONObject()
             val okFlag = root.optBoolean("ok")
+            val prevStarted = synchronized(lock) { states[videoId]?.startedAtMs ?: 0 }
             val newState = if (okFlag) {
                 when (data.optString("status")) {
+                    "cancelled" -> DlState(
+                        videoId = videoId,
+                        status = DlStatus.CANCELLED,
+                        startedAtMs = prevStarted,
+                        elapsedSec = data.optDouble("elapsed_sec"),
+                        formatsTable = data.optString("formats_table"),
+                        log = data.optString("log"),
+                        title = synchronized(lock) { states[videoId]?.title },
+                    )
                     "ok" -> DlState(
                         videoId = videoId,
                         status = DlStatus.DONE,
+                        startedAtMs = prevStarted,
                         percent = 100.0,
                         formatLabel = formatLabel(data),
                         filesize = data.optLong("filesize"),
@@ -132,6 +183,7 @@ object DownloadManager {
                     else -> DlState(
                         videoId = videoId,
                         status = DlStatus.NO_SINGLE,
+                        startedAtMs = prevStarted,
                         formatLabel = "単一ファイル形式なし（360p以下）",
                         elapsedSec = data.optDouble("elapsed_sec"),
                         formatsTable = data.optString("formats_table"),
@@ -149,6 +201,7 @@ object DownloadManager {
                 DlState(
                     videoId = videoId,
                     status = DlStatus.FAILED,
+                    startedAtMs = prevStarted,
                     elapsedSec = data.optDouble("elapsed_sec"),
                     errorText = errText,
                     formatsTable = data.optString("formats_table"),
@@ -172,7 +225,11 @@ object DownloadManager {
     }
 
     /** Reads the per-video progress JSON files dl.py writes and folds
-     * them into the RUNNING states. */
+     * them into the RUNNING states. Also folds in the live log file
+     * dl.py streams (<id>.log.txt, tail only) so the detail screen can
+     * show what the engine is doing during the slow start-up phase,
+     * and the phase name from the progress JSON -- unless a stop is
+     * already in flight, whose "stopping" phase wins. */
     private fun pollProgress() {
         val dir = dlDir ?: return
         val runningIds = synchronized(lock) {
@@ -180,22 +237,45 @@ object DownloadManager {
         }
         var changed = false
         for (id in runningIds) {
-            val f = File(dir, "$id.progress.json")
-            if (!f.exists()) continue
-            try {
-                val o = JSONObject(f.readText())
-                synchronized(lock) {
-                    val cur = states[id] ?: return@synchronized
-                    if (cur.status != DlStatus.RUNNING) return@synchronized
-                    states[id] = cur.copy(
-                        percent = o.optDouble("percent", cur.percent),
-                        downloadedBytes = o.optLong("downloaded_bytes", cur.downloadedBytes),
-                        totalBytes = o.optLong("total_bytes", cur.totalBytes),
-                        speedBps = o.optDouble("speed", cur.speedBps),
-                    )
-                    changed = true
-                }
-            } catch (e: Exception) { /* partial write; next poll retries */ }
+            var phase: String? = null
+            var percent: Double? = null
+            var downloaded = 0L
+            var total = 0L
+            var speed = 0.0
+            val pf = File(dir, "$id.progress.json")
+            if (pf.exists()) {
+                try {
+                    val o = JSONObject(pf.readText())
+                    phase = o.optString("status").ifBlank { null }
+                    percent = o.optDouble("percent", Double.NaN)
+                        .takeUnless { it.isNaN() }
+                    downloaded = o.optLong("downloaded_bytes", 0)
+                    total = o.optLong("total_bytes", 0)
+                    speed = o.optDouble("speed", 0.0)
+                } catch (e: Exception) { /* partial write; next poll retries */ }
+            }
+            var liveLog: String? = null
+            val lf = File(dir, "$id.log.txt")
+            if (lf.exists()) {
+                try {
+                    val text = lf.readText()
+                    liveLog = if (text.length > 12000) text.takeLast(12000) else text
+                } catch (e: Exception) { /* best-effort */ }
+            }
+            if (phase == null && liveLog == null) continue
+            synchronized(lock) {
+                val cur = states[id] ?: return@synchronized
+                if (cur.status != DlStatus.RUNNING) return@synchronized
+                states[id] = cur.copy(
+                    phase = if (cur.phase == "stopping") "stopping" else phase ?: cur.phase,
+                    percent = percent ?: cur.percent,
+                    downloadedBytes = if (downloaded > 0) downloaded else cur.downloadedBytes,
+                    totalBytes = if (total > 0) total else cur.totalBytes,
+                    speedBps = if (speed > 0) speed else cur.speedBps,
+                    log = liveLog ?: cur.log,
+                )
+                changed = true
+            }
         }
         if (changed) notifyListeners()
     }

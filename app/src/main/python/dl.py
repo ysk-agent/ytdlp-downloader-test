@@ -20,6 +20,14 @@ v0.1.1: a QuickJS runtime (quickjs-ng, built in CI and bundled via
 jniLibs as libqjs.so) and the yt-dlp-ejs solver package are wired in,
 after an A/B over the phone's own egress (2026-11-28) showed the
 single-file 360p format only appears when both are present.
+
+v0.1.3 (at Yosuke's request, 2026-11-28): downloads can be stopped --
+the Kotlin side drops a <video_id>.cancel file and the progress hook /
+phase boundaries honour it cooperatively, deleting the .part file --
+and the log is streamed live to <video_id>.log.txt with [app +Xs]
+phase markers, because the start-up phase (extraction + JS challenge
+solving) is slow and was previously a black box. The final result JSON
+is also persisted to <video_id>.result.json for post-mortem reading.
 """
 
 from __future__ import annotations
@@ -73,23 +81,66 @@ def _runtime_params() -> dict:
     return {}
 
 
-class _Logger:
-    """Collects yt-dlp's own log lines so the UI can show them verbatim."""
+class _Cancelled(Exception):
+    """Raised cooperatively when the Kotlin side asks to stop a download."""
 
-    def __init__(self) -> None:
+
+def _cancel_path(video_id: str) -> Path:
+    assert _DL_DIR is not None, "dl.init() not called"
+    return _DL_DIR / f"{video_id}.cancel"
+
+
+def _cancel_requested(video_id: str) -> bool:
+    return _cancel_path(video_id).exists()
+
+
+def _log_path(video_id: str) -> Path:
+    assert _DL_DIR is not None, "dl.init() not called"
+    return _DL_DIR / f"{video_id}.log.txt"
+
+
+def _result_path(video_id: str) -> Path:
+    assert _DL_DIR is not None, "dl.init() not called"
+    return _DL_DIR / f"{video_id}.result.json"
+
+
+class _Logger:
+    """Collects yt-dlp's own log lines so the UI can show them verbatim.
+
+    v0.1.3: every line is also streamed to <video_id>.log.txt the moment
+    it arrives, so the detail screen can show the log *while* a download
+    is still in its slow start-up phase (extraction + JS challenge
+    solving) instead of only after it finishes. App-side phase lines
+    carry an elapsed-seconds marker so the slow parts are visible.
+    """
+
+    def __init__(self, video_id: str, started: float) -> None:
         self.lines: list[str] = []
+        self._path = _log_path(video_id)
+        self._started = started
+
+    def _append(self, line: str) -> None:
+        self.lines.append(line)
+        try:
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:  # noqa: BLE001 - live log is best-effort
+            pass
+
+    def app(self, msg) -> None:
+        self._append(f"[app +{time.time() - self._started:.1f}s] {msg}")
 
     def debug(self, msg) -> None:
-        self.lines.append(str(msg))
+        self._append(str(msg))
 
     def info(self, msg) -> None:
-        self.lines.append(str(msg))
+        self._append(str(msg))
 
     def warning(self, msg) -> None:
-        self.lines.append("WARNING: " + str(msg))
+        self._append("WARNING: " + str(msg))
 
     def error(self, msg) -> None:
-        self.lines.append("ERROR: " + str(msg))
+        self._append("ERROR: " + str(msg))
 
 
 def _progress_path(video_id: str) -> Path:
@@ -136,21 +187,56 @@ def download(video_id: str) -> str:
     assert _DL_DIR is not None, "dl.init() not called"
     import yt_dlp
 
-    logger = _Logger()
-    logger.info(
-        f"[app] js_runtime={_js_runtime_label()} ejs_package={_ejs_available()}"
-    )
-    url = f"https://www.youtube.com/watch?v={video_id}"
     started = time.time()
+    # Fresh run: drop stale control/log/result files from a previous run.
+    for p in (_cancel_path(video_id), _log_path(video_id), _result_path(video_id)):
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+    logger = _Logger(video_id, started)
+
+    def finish(payload: dict) -> str:
+        text = json.dumps(payload, ensure_ascii=False)
+        try:
+            _result_path(video_id).write_text(text, encoding="utf-8")
+        except Exception:  # noqa: BLE001 - result file is best-effort
+            pass
+        return text
+
+    def cancelled_result() -> str:
+        # Remove the partial file: a cancelled download leaves nothing
+        # behind that could be mistaken for a completed one.
+        assert _DL_DIR is not None
+        for part in _DL_DIR.glob(f"{video_id}.*.part"):
+            try:
+                part.unlink()
+            except FileNotFoundError:
+                pass
+        logger.app("cancelled by user; partial file removed")
+        base["status"] = "cancelled"
+        base["elapsed_sec"] = round(time.time() - started, 2)
+        base["log"] = "\n".join(logger.lines[-200:])
+        _write_progress(video_id, {"status": "cancelled", "percent": 0.0})
+        return finish({"ok": True, "data": base})
+
+    url = f"https://www.youtube.com/watch?v={video_id}"
     base = {
         "video_id": video_id,
         "ytdlp_version": yt_dlp.version.__version__,
         "js_runtime": _js_runtime_label(),
         "ejs_package": _ejs_available(),
     }
+    logger.app(
+        f"start js_runtime={_js_runtime_label()} ejs_package={_ejs_available()}"
+    )
     _write_progress(video_id, {"status": "extracting", "percent": 0.0})
     try:
         # --- 1. format list -------------------------------------------------
+        # NOTE: extraction cannot be interrupted cooperatively (yt-dlp
+        # offers no hook there), so a cancel requested during this phase
+        # takes effect as soon as extraction returns.
+        logger.app("phase=extract begin (format list + JS challenge solving)")
         with yt_dlp.YoutubeDL(
             {
                 "quiet": True,
@@ -165,6 +251,12 @@ def download(video_id: str) -> str:
         base["title"] = info.get("title")
         base["formats_table"] = _fmt_table(formats)
         base["format_count"] = len(formats)
+        logger.app(
+            f"phase=extract done formats={len(formats)} "
+            f"title={info.get('title')!r}"
+        )
+        if _cancel_requested(video_id):
+            return cancelled_result()
 
         # --- 2. pick a single-file format at or below 360p ------------------
         singles = _single_file_candidates(formats)
@@ -175,7 +267,7 @@ def download(video_id: str) -> str:
             base["elapsed_sec"] = round(time.time() - started, 2)
             base["log"] = "\n".join(logger.lines[-200:])
             _write_progress(video_id, {"status": "no_single_360", "percent": 0.0})
-            return json.dumps({"ok": True, "data": base}, ensure_ascii=False)
+            return finish({"ok": True, "data": base})
         chosen = max(
             le360,
             key=lambda f: (
@@ -192,8 +284,16 @@ def download(video_id: str) -> str:
         base["acodec"] = chosen.get("acodec")
 
         # --- 3. download that one format ------------------------------------
+        first_bytes_logged = False
+
         def hook(d):
+            nonlocal first_bytes_logged
+            if _cancel_requested(video_id):
+                raise _Cancelled()
             if d.get("status") == "downloading":
+                if not first_bytes_logged:
+                    first_bytes_logged = True
+                    logger.app("phase=download first bytes received")
                 total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
                 done = d.get("downloaded_bytes") or 0
                 _write_progress(
@@ -210,6 +310,10 @@ def download(video_id: str) -> str:
             elif d.get("status") == "finished":
                 _write_progress(video_id, {"status": "finished", "percent": 100.0})
 
+        logger.app(
+            f"phase=download begin format={chosen.get('format_id')} "
+            f"ext={chosen.get('ext')} {chosen.get('width')}x{chosen.get('height')}"
+        )
         outtmpl = str(_DL_DIR / f"{video_id}.%(ext)s")
         with yt_dlp.YoutubeDL(
             {
@@ -226,6 +330,17 @@ def download(video_id: str) -> str:
             }
         ) as ydl:
             info2 = ydl.extract_info(url, download=True)
+        if _cancel_requested(video_id):
+            # Cancel landed after the transfer finished: honour it and
+            # drop the completed file rather than reporting success.
+            req0 = ((info2 or {}).get("requested_downloads") or [{}])[0]
+            fp = req0.get("filepath")
+            if fp:
+                try:
+                    Path(fp).unlink()
+                except FileNotFoundError:
+                    pass
+            return cancelled_result()
         elapsed = time.time() - started
         path = None
         req = (info2 or {}).get("requested_downloads") or []
@@ -234,7 +349,10 @@ def download(video_id: str) -> str:
         if path is None:
             matches = sorted(_DL_DIR.glob(f"{video_id}.*"))
             matches = [m for m in matches if not m.name.endswith(".progress.json")
-                       and not m.name.endswith(".part")]
+                       and not m.name.endswith(".part")
+                       and not m.name.endswith(".log.txt")
+                       and not m.name.endswith(".result.json")
+                       and not m.name.endswith(".cancel")]
             if matches:
                 path = str(matches[0])
         size = Path(path).stat().st_size if path and Path(path).exists() else 0
@@ -243,12 +361,15 @@ def download(video_id: str) -> str:
         base["filesize"] = size
         base["elapsed_sec"] = round(elapsed, 2)
         base["avg_speed_bps"] = (size / elapsed) if elapsed > 0 else 0
+        logger.app(f"phase=download done size={size}")
         base["log"] = "\n".join(logger.lines[-200:])
         _write_progress(video_id, {"status": "ok", "percent": 100.0})
-        return json.dumps({"ok": True, "data": base}, ensure_ascii=False)
+        return finish({"ok": True, "data": base})
     except Exception as e:  # noqa: BLE001 - the traceback IS the result here
+        if _cancel_requested(video_id):
+            return cancelled_result()
         _write_progress(video_id, {"status": "failed", "percent": 0.0})
-        return json.dumps(
+        return finish(
             {
                 "ok": False,
                 "error": {
@@ -262,6 +383,5 @@ def download(video_id: str) -> str:
                     "elapsed_sec": round(time.time() - started, 2),
                     "log": "\n".join(logger.lines[-200:]),
                 },
-            },
-            ensure_ascii=False,
+            }
         )
