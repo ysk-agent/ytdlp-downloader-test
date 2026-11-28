@@ -46,7 +46,9 @@ jobs:
               "$SRC/qjs.c" "$SRC/gen/repl.c" "$SRC/gen/standalone.c" \
               "$SRC/quickjs.c" "$SRC/libregexp.c" "$SRC/libunicode.c" \
               "$SRC/dtoa.c" "$SRC/quickjs-libc.c" \
-              -lm -lpthread -ldl
+              -lm
+          # No -lpthread/-ldl: on Android both live inside Bionic libc and
+          # the NDK linker has no separate stubs for them.
           }
           build_abi aarch64-linux-android26-clang arm64-v8a
           build_abi x86_64-linux-android26-clang x86_64
