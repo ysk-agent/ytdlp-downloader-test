@@ -126,6 +126,7 @@ class DetailActivity : AppCompatActivity() {
                     "extracting" -> "開始処理中（フォーマット取得・チャレンジ解決）"
                     "downloading" -> "ダウンロード中"
                     "finished" -> "仕上げ中"
+                    "publishing" -> "保存中（端末へ登録）"
                     "stopping" -> "停止中…"
                     else -> "処理中"
                 }

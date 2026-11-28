@@ -25,6 +25,10 @@ data class DlState(
     val formatsTable: String? = null,
     val log: String? = null,
     val title: String? = null,
+    val channelName: String? = null,
+    /** MediaStore Uri once the file is published (v0.1.9); [path]
+     * then holds the human-readable "Movies/YT Offline/…" path. */
+    val mediaUri: String? = null,
 )
 
 /** In-memory download manager (the persistent ContentProvider queue of
@@ -141,6 +145,7 @@ object DownloadManager {
             ) return
             states[v.id] = DlState(
                 v.id, DlStatus.QUEUED, title = v.title,
+                channelName = v.channelName,
                 startedAtMs = System.currentTimeMillis(),
             )
             pending.addLast(v.id)
@@ -212,12 +217,70 @@ object DownloadManager {
     }
 
     private fun startDownload(videoId: String) {
-        Dl.download(videoId) { root ->
+        Dl.download(videoId) { root -> finishDownload(videoId, root) }
+    }
+
+    private fun finishDownload(videoId: String, root: JSONObject) {
             val dir0 = dlDir
             if (dir0 != null) ioExec.execute { File(dir0, "$videoId.cancel").delete() }
             val data = root.optJSONObject("data") ?: JSONObject()
             val okFlag = root.optBoolean("ok")
             val prevStarted = synchronized(lock) { states[videoId]?.startedAtMs ?: 0 }
+
+            // v0.1.9: a completed download is published (metadata
+            // embed + MediaStore) before it becomes DONE. That is
+            // file IO, so it runs on the IO executor while the slot
+            // stays occupied and the state shows a "publishing"
+            // phase; the DONE transition happens when it returns.
+            val rawPath = if (data.isNull("path")) null else data.optString("path")
+            if (okFlag && data.optString("status") == "ok" &&
+                !rawPath.isNullOrBlank() && appContext != null
+            ) {
+                val prevTitle = synchronized(lock) { states[videoId]?.title }
+                val prevChannel = synchronized(lock) { states[videoId]?.channelName }
+                synchronized(lock) {
+                    val cur = states[videoId]
+                    if (cur != null) {
+                        states[videoId] = cur.copy(phase = "publishing", percent = 100.0)
+                    }
+                }
+                notifyListeners(videoId)
+                val ctx = appContext!!
+                ioExec.execute {
+                    val pub = try {
+                        Publisher.publish(
+                            ctx, File(rawPath), videoId, data, prevTitle, prevChannel,
+                        )
+                    } catch (e: Exception) {
+                        android.util.Log.w("DownloadManager", "publish failed", e)
+                        null
+                    }
+                    val done = DlState(
+                        videoId = videoId,
+                        status = DlStatus.DONE,
+                        startedAtMs = prevStarted,
+                        percent = 100.0,
+                        formatLabel = formatLabel(data),
+                        filesize = data.optLong("filesize"),
+                        path = pub?.displayPath ?: rawPath,
+                        mediaUri = pub?.mediaUri,
+                        elapsedSec = data.optDouble("elapsed_sec"),
+                        avgSpeedBps = data.optDouble("avg_speed_bps"),
+                        formatsTable = data.optString("formats_table"),
+                        log = data.optString("log"),
+                        title = prevTitle,
+                        channelName = prevChannel,
+                    )
+                    synchronized(lock) {
+                        states[videoId] = done
+                        running = (running - 1).coerceAtLeast(0)
+                    }
+                    notifyListeners(videoId)
+                    pump()
+                }
+                return
+            }
+
             val newState = if (okFlag) {
                 when (data.optString("status")) {
                     "cancelled" -> DlState(
@@ -278,7 +341,6 @@ object DownloadManager {
             }
             notifyListeners(videoId)
             pump()
-        }
     }
 
     private fun formatLabel(data: JSONObject): String {

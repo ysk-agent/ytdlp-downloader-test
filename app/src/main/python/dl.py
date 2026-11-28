@@ -67,6 +67,16 @@ Verified via run-as before release: --version passthrough, the
 provider's exact stdin invocation shape, and spool cleanup. The
 v0.1.5 chdir stays (harmless, and a sane base for any relative
 resolution), but it is not the fix.
+
+v0.1.9 (Kotlin side publishes; dl.py only supplies the fields):
+the result now also carries uploader / channel_id / upload_date /
+webpage_url / duration, which Publisher.kt embeds into the MP4 as
+one JSON record (plus standard title/artist atoms) before copying
+the file into MediaStore (Movies/YT Offline). Also, the actual
+downloaded format is now asserted from the progress hook's
+info_dict -- requested_downloads entries carry format_id=None,
+which produced the spurious "actual format None" warning in
+v0.1.6-v0.1.8 logs.
 """
 
 from __future__ import annotations
@@ -298,6 +308,7 @@ def download(video_id: str) -> str:
     _write_progress(video_id, {"status": "extracting", "percent": 0.0})
 
     first_bytes_logged = False
+    finished_format: dict = {}
 
     def hook(d):
         nonlocal first_bytes_logged
@@ -321,6 +332,13 @@ def download(video_id: str) -> str:
                 },
             )
         elif d.get("status") == "finished":
+            # The hook's info_dict is the reliable source for the
+            # actually-downloaded format_id (requested_downloads
+            # entries carry format_id=None; v0.1.6 logged a spurious
+            # "actual format None" warning because of that).
+            fid = (d.get("info_dict") or {}).get("format_id")
+            if fid:
+                finished_format["id"] = str(fid)
             _write_progress(video_id, {"status": "finished", "percent": 100.0})
 
     try:
@@ -349,6 +367,13 @@ def download(video_id: str) -> str:
             info = ydl.extract_info(url, download=False)
             formats = info.get("formats") or []
             base["title"] = info.get("title")
+            # Metadata for the v0.1.9 publish step (MediaStore columns
+            # + the JSON embedded into the MP4 by the Kotlin side).
+            base["uploader"] = info.get("uploader") or info.get("channel")
+            base["channel_id"] = info.get("channel_id") or info.get("uploader_id")
+            base["upload_date"] = info.get("upload_date")
+            base["webpage_url"] = info.get("webpage_url") or url
+            base["duration"] = info.get("duration")
             base["formats_table"] = _fmt_table(formats)
             base["format_count"] = len(formats)
             logger.app(
@@ -402,14 +427,14 @@ def download(video_id: str) -> str:
             dl_info.pop("requested_downloads", None)
             info2 = ydl.process_ie_result(dl_info, download=True)
         req = (info2 or {}).get("requested_downloads") or []
-        if req:
-            actual = str(req[0].get("format_id"))
+        actual = finished_format.get("id")
+        if actual:
+            base["format_id_actual"] = actual
             if actual != base["format_id"]:
                 logger.app(
                     f"WARNING actual format {actual} != chosen "
                     f"{base['format_id']}"
                 )
-                base["format_id_actual"] = actual
         if _cancel_requested(video_id):
             # Cancel landed after the transfer finished: honour it and
             # drop the completed file rather than reporting success.
