@@ -31,8 +31,10 @@ data class DlState(
     val mediaUri: String? = null,
 )
 
-/** In-memory download manager (the persistent ContentProvider queue of
- * the main app is out of scope for this test app).
+/** Download manager. The queue itself is in-memory (a persistent
+ * queue is the main app's concern), but completed downloads are
+ * recorded durably (DownloadedStore, v0.1.11) so their DONE flag
+ * survives restarts.
  *
  * Continuous-selection semantics: enqueue() never blocks the UI. At most
  * [maxParallel] downloads run at once -- that number is the only knob,
@@ -60,10 +62,28 @@ object DownloadManager {
     @Volatile private var dlDir: File? = null
     @Volatile private var pollerStarted = false
     @Volatile private var appContext: android.content.Context? = null
+    /** Durable downloaded records (v0.1.11), mirrored into [states]
+     * as DONE entries so the feed's downloaded flag survives feed
+     * refreshes and process restarts. Guarded by [lock]. */
+    private val records = LinkedHashMap<String, DownloadedStore.Record>()
 
     fun init(dir: File, ctx: android.content.Context? = null) {
         dlDir = dir
         if (ctx != null) appContext = ctx.applicationContext
+        // Seed DONE states from the durable record, then reconcile
+        // against reality off-thread (a record whose published file
+        // was deleted outside the app loses its flag).
+        val loaded = DownloadedStore.load(dir)
+        synchronized(lock) {
+            for (r in loaded) {
+                records[r.videoId] = r
+                if (states[r.videoId] == null) states[r.videoId] = r.toState()
+            }
+        }
+        val c = appContext
+        if (c != null && loaded.isNotEmpty()) {
+            ioExec.execute { reconcileRecords(c) }
+        }
         if (!pollerStarted) {
             pollerStarted = true
             Thread {
@@ -73,6 +93,96 @@ object DownloadManager {
                 }
             }.apply { isDaemon = true; name = "dl-progress-poller" }.start()
         }
+    }
+
+    private fun DownloadedStore.Record.toState(): DlState = DlState(
+        videoId = videoId,
+        status = DlStatus.DONE,
+        percent = 100.0,
+        startedAtMs = downloadedAtMs,
+        formatLabel = formatLabel,
+        filesize = filesize,
+        path = path,
+        mediaUri = mediaUri,
+        title = title,
+        channelName = channelName,
+    )
+
+    /** Records a finished download durably. Call on ioExec: it
+     * rewrites the (small) records file. */
+    private fun persistRecord(state: DlState) {
+        val dir = dlDir ?: return
+        val rec = DownloadedStore.Record(
+            videoId = state.videoId,
+            title = state.title,
+            channelName = state.channelName,
+            formatLabel = state.formatLabel,
+            filesize = state.filesize,
+            path = state.path,
+            mediaUri = state.mediaUri,
+            downloadedAtMs = System.currentTimeMillis(),
+        )
+        val snapshot = synchronized(lock) {
+            records[state.videoId] = rec
+            records.values.toList()
+        }
+        try {
+            DownloadedStore.save(dir, snapshot)
+        } catch (e: Exception) {
+            android.util.Log.w("DownloadManager", "record save failed", e)
+        }
+    }
+
+    /** Drops records whose file no longer exists: for published
+     * files, one MediaStore query over our relative path (indexed,
+     * O(1) round trips regardless of file count); for internal
+     * files, an existence check. Runs on ioExec at startup. */
+    private fun reconcileRecords(ctx: android.content.Context) {
+        val existingIds = HashSet<Long>()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+            try {
+                ctx.contentResolver.query(
+                    android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(android.provider.MediaStore.Video.Media._ID),
+                    "${android.provider.MediaStore.Video.Media.RELATIVE_PATH} = ?" +
+                        " OR ${android.provider.MediaStore.Video.Media.RELATIVE_PATH} = ?",
+                    arrayOf(Publisher.RELATIVE_PATH, Publisher.RELATIVE_PATH + "/"),
+                    null,
+                )?.use { c ->
+                    while (c.moveToNext()) existingIds.add(c.getLong(0))
+                }
+            } catch (e: Exception) {
+                // If the query itself fails, trust the records as-is
+                // rather than wiping flags on a transient error.
+                android.util.Log.w("DownloadManager", "reconcile query failed", e)
+                return
+            }
+        }
+        val dead = mutableListOf<String>()
+        val snapshot = synchronized(lock) { records.values.toList() }
+        for (r in snapshot) {
+            val alive = if (r.mediaUri != null) {
+                val id = r.mediaUri.substringAfterLast('/').toLongOrNull()
+                id != null && id in existingIds
+            } else {
+                r.path != null && File(r.path).exists()
+            }
+            if (!alive) dead.add(r.videoId)
+        }
+        if (dead.isEmpty()) return
+        val dir = dlDir ?: return
+        val remaining = synchronized(lock) {
+            for (id in dead) {
+                records.remove(id)
+                val st = states[id]
+                if (st != null && st.status == DlStatus.DONE) states.remove(id)
+            }
+            records.values.toList()
+        }
+        try {
+            DownloadedStore.save(dir, remaining)
+        } catch (e: Exception) { /* best-effort */ }
+        notifyListeners(null)
     }
 
     fun addListener(l: (String?) -> Unit) { synchronized(lock) { listeners.add(l) } }
@@ -275,6 +385,7 @@ object DownloadManager {
                         states[videoId] = done
                         running = (running - 1).coerceAtLeast(0)
                     }
+                    persistRecord(done)
                     notifyListeners(videoId)
                     pump()
                 }
@@ -338,6 +449,9 @@ object DownloadManager {
             synchronized(lock) {
                 states[videoId] = newState
                 running = (running - 1).coerceAtLeast(0)
+            }
+            if (newState.status == DlStatus.DONE) {
+                ioExec.execute { persistRecord(newState) }
             }
             notifyListeners(videoId)
             pump()

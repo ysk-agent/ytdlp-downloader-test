@@ -275,10 +275,26 @@ class MainActivity : AppCompatActivity() {
             }
             val errors = data.optJSONObject("errors")
             val errCount = errors?.length() ?: 0
+            // New-since-last-update count (v0.1.11): the previous
+            // feed's id set is persisted; the headline number stays
+            // the grand total, with how many items are newer than
+            // the previous update shown alongside.
+            val prefs = getSharedPreferences("settings", 0)
+            val prevIds = prefs.getString("feed_prev_ids", null)
+                ?.split("\n")?.filter { it.isNotBlank() }?.toHashSet()
+            val newCount = prevIds?.let { p -> items.count { it.id !in p } }
+            prefs.edit()
+                .putString("feed_prev_ids", items.joinToString("\n") { it.id })
+                .apply()
             captureScrollAnchor()
             feedAdapter.set(items)
             restoreScrollAnchor()
-            status.text = "経済 feed：最新 ${items.size} 件" +
+            status.text = "経済 feed：全 ${items.size} 件" +
+                when {
+                    newCount == null -> ""
+                    newCount > 0 -> "（前回更新より新しい動画 ${newCount} 件）"
+                    else -> "（新着なし）"
+                } +
                 if (errCount > 0) "（${errCount} チャンネル取得失敗）" else ""
         }
     }

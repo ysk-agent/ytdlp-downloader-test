@@ -30,7 +30,7 @@ object Publisher {
 
     data class Outcome(val displayPath: String, val mediaUri: String?)
 
-    private const val RELATIVE_PATH = "Movies/YT Offline"
+    const val RELATIVE_PATH = "Movies/YT Offline"
 
     fun publish(
         ctx: Context,
