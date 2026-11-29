@@ -18,11 +18,17 @@ import org.json.JSONObject
 class MainActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var modeChip: TextView
+    private lateinit var groupChip: TextView
     private lateinit var parallelValue: TextView
     private lateinit var feedAdapter: FeedAdapter
     private lateinit var feedRv: RecyclerView
     private lateinit var feedLm: LinearLayoutManager
-    private var economyIds: List<String> = emptyList()
+    // Feed groups from assets/groups.json (v0.1.15; the full
+    // 12-group set is shared with yt-client-android -- until now
+    // only the economy group was bundled). The selected group is
+    // persisted; the feed shows one group at a time.
+    private var groups: List<Pair<String, List<String>>> = emptyList()
+    private var currentGroup: String = ""
     private var continuous: Boolean = false
     // Feed scroll position, kept explicitly (v0.1.10): the platform's
     // automatic RecyclerView state restore does not survive this
@@ -86,6 +92,10 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(2))
         }
+        groupChip = Ui.chip(this, "", true).apply {
+            setOnClickListener { showGroupPicker() }
+        }
+        controls.addView(groupChip)
         modeChip = Ui.chip(this, "", continuous).apply {
             setOnClickListener {
                 continuous = !continuous
@@ -93,7 +103,9 @@ class MainActivity : AppCompatActivity() {
                 refreshModeChip()
             }
         }
-        controls.addView(modeChip)
+        controls.addView(modeChip, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
         val refresh = Ui.chip(this, "feed 更新").apply {
             setOnClickListener { loadFeed() }
         }
@@ -176,7 +188,8 @@ class MainActivity : AppCompatActivity() {
         scrollAnchorPos = prefs.getInt("feed_anchor_pos", 0)
 
         refreshModeChip()
-        loadEconomyIds()
+        loadGroups()
+        refreshGroupChip()
         loadFeed()
     }
 
@@ -246,29 +259,79 @@ class MainActivity : AppCompatActivity() {
         parallelValue.text = "$n"
     }
 
-    private fun loadEconomyIds() {
+    private fun loadGroups() {
         try {
             val text = assets.open("groups.json").bufferedReader().readText()
             val arr = JSONArray(text)
+            val loaded = ArrayList<Pair<String, List<String>>>()
             for (i in 0 until arr.length()) {
                 val g = arr.getJSONObject(i)
-                if (g.optString("name") == "経済") {
-                    val ids = g.getJSONArray("channel_ids")
-                    economyIds = (0 until ids.length()).map { ids.getString(it) }
-                }
+                val ids = g.getJSONArray("channel_ids")
+                loaded.add(
+                    g.optString("name") to
+                        (0 until ids.length()).map { ids.getString(it) }
+                )
+            }
+            groups = loaded
+            val saved = getSharedPreferences("settings", 0)
+                .getString("feed_group", null)
+            currentGroup = when {
+                saved != null && loaded.any { it.first == saved } -> saved
+                loaded.any { it.first == "経済" } -> "経済"
+                else -> loaded.firstOrNull()?.first ?: ""
             }
         } catch (e: Exception) {
             status.text = "groups.json の読み込みに失敗しました: ${e.message}"
         }
     }
 
-    private fun loadFeed() {
-        if (economyIds.isEmpty()) {
-            status.text = "経済グループのチャンネルがありません"
+    private fun refreshGroupChip() {
+        val n = groups.firstOrNull { it.first == currentGroup }?.second?.size ?: 0
+        groupChip.text = "$currentGroup（$n）▾"
+    }
+
+    private fun showGroupPicker() {
+        if (groups.isEmpty()) return
+        val labels = groups.map { "${it.first}（${it.second.size} チャンネル）" }
+            .toTypedArray()
+        val checked = groups.indexOfFirst { it.first == currentGroup }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("フィードのグループ")
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                val name = groups[which].first
+                if (name == currentGroup) return@setSingleChoiceItems
+                currentGroup = name
+                getSharedPreferences("settings", 0).edit()
+                    .putString("feed_group", name).apply()
+                refreshGroupChip()
+                // A different feed: the scroll anchor belongs to the
+                // old one, so the new feed starts at the top.
+                scrollAnchorId = null
+                scrollAnchorPos = 0
+                scrollAnchorOffset = 0
+                loadFeed(keepAnchor = false)
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun currentGroupIds(): List<String> =
+        groups.firstOrNull { it.first == currentGroup }?.second ?: emptyList()
+
+    private fun loadFeed(keepAnchor: Boolean = true) {
+        val ids = currentGroupIds()
+        if (ids.isEmpty()) {
+            status.text = "「$currentGroup」グループのチャンネルがありません"
             return
         }
-        status.text = "経済 ${economyIds.size} チャンネルの feed を取得中…"
-        Bridge.call("feeds", JSONArray(economyIds).toString()) { data, err ->
+        if (keepAnchor) captureScrollAnchor()
+        val groupAtCall = currentGroup
+        status.text = "$currentGroup ${ids.size} チャンネルの feed を取得中…"
+        Bridge.call("feeds", JSONArray(ids).toString()) { data, err ->
+            // A group switch during the fetch starts its own load;
+            // this stale result must not overwrite the new feed.
+            if (groupAtCall != currentGroup) return@call
             if (err != null || data == null) {
                 status.text = "feed 取得に失敗しました: $err"
                 return@call
@@ -284,20 +347,21 @@ class MainActivity : AppCompatActivity() {
             val errors = data.optJSONObject("errors")
             val errCount = errors?.length() ?: 0
             // New-since-last-update count (v0.1.11): the previous
-            // feed's id set is persisted; the headline number stays
-            // the grand total, with how many items are newer than
-            // the previous update shown alongside.
+            // feed's id set is persisted PER GROUP (v0.1.15); the
+            // headline number stays the grand total, with how many
+            // items are newer than the previous update shown
+            // alongside.
             val prefs = getSharedPreferences("settings", 0)
-            val prevIds = prefs.getString("feed_prev_ids", null)
+            val prevKey = "feed_prev_ids_$groupAtCall"
+            val prevIds = prefs.getString(prevKey, null)
                 ?.split("\n")?.filter { it.isNotBlank() }?.toHashSet()
             val newCount = prevIds?.let { p -> items.count { it.id !in p } }
             prefs.edit()
-                .putString("feed_prev_ids", items.joinToString("\n") { it.id })
+                .putString(prevKey, items.joinToString("\n") { it.id })
                 .apply()
-            captureScrollAnchor()
             feedAdapter.set(items)
-            restoreScrollAnchor()
-            status.text = "経済 feed：全 ${items.size} 件" +
+            if (keepAnchor) restoreScrollAnchor()
+            status.text = "$groupAtCall feed：全 ${items.size} 件" +
                 when {
                     newCount == null -> ""
                     newCount > 0 -> "（前回更新より新しい動画 ${newCount} 件）"

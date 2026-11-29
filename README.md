@@ -21,8 +21,11 @@ build. Its only job is to answer, on a real device (moto g05):
   ContentProvider queue.
 - The feed is yt-client's fast feed, reused as-is: the `yt_channel`
   Python package and the bridge `feeds()` call (Atom feeds fetched in
-  parallel over HTTP/2, Shorts excluded, newest first), restricted to
-  the economy group (156 channels, `app/src/main/assets/groups.json`).
+  parallel over HTTP/2, Shorts excluded, newest first). The feed
+  shows one channel group at a time from `app/src/main/assets/groups.json`
+  (the 12-group set shared with yt-client-android, 313 channels in
+  total); a chip on the main screen switches groups, and the choice
+  persists across launches.
 - Tapping a row in normal mode opens the detail screen. A
   continuous-selection mode makes a tap start the download immediately,
   in place, so videos can be tapped one after another. Downloads run in
