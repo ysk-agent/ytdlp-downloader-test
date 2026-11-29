@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  RUN_EMULATOR_TEST: 'false'
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -90,8 +92,12 @@ jobs:
             ~/.android/avd/*
             ~/.android/adb*
           key: avd-35-pixel6-v1
+      # Emulator launch test is OFF during the v0.1.17+ bgutil spike
+      # verification cycles (Yosuke, 2026-11-29: it costs minutes per
+      # run and the device itself is the verification target). Flip
+      # RUN_EMULATOR_TEST to 'true' at workflow level to re-enable.
       - name: Create AVD and generate snapshot for caching
-        if: steps.avd-cache.outputs.cache-hit != 'true'
+        if: steps.avd-cache.outputs.cache-hit != 'true' && env.RUN_EMULATOR_TEST == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -102,6 +108,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: echo "Generated AVD snapshot for caching."
       - name: Launch app on emulator
+        if: env.RUN_EMULATOR_TEST == 'true'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -112,7 +119,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash ci/emulator-launch-test.sh
       - name: Upload launch-test evidence
-        if: always()
+        if: always() && env.RUN_EMULATOR_TEST == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: launch-test-evidence

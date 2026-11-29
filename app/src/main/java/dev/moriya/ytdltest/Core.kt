@@ -107,7 +107,9 @@ object Dl {
                 android.util.Log.i("Dl", "bun shim exists=${File(bunPath).exists()} path=$bunPath")
                 // v0.1.17 spike: bgutil provider locations (extraction
                 // may still be running; dl.py checks per download).
-                val bgutilHome = File(filesDir, "bgutil/server").absolutePath
+                // The bundle IS the provider's server tree, extracted
+                // at filesDir/bgutil itself (v0.1.18 path fix).
+                val bgutilHome = File(filesDir, "bgutil").absolutePath
                 val nodePath = File(filesDir, "bgutil/node").absolutePath
                 Python.getInstance().getModule("dl").callAttr(
                     "init", dlDir.absolutePath, bunPath, bgutilHome, nodePath
@@ -148,14 +150,14 @@ object Dl {
  * wrapper answers that one call itself and forwards everything
  * else to the bundled Bun binary. */
 object Bgutil {
-    private const val VERSION = "2.0.2-spike1"
+    private const val VERSION = "2.0.2-spike2"
 
     fun extractIfNeeded(filesDir: File, nativeLibDir: String, assets: android.content.res.AssetManager) {
         try {
             val root = File(filesDir, "bgutil")
             val marker = File(root, ".version")
             if (marker.exists() && marker.readText().trim() == VERSION &&
-                File(root, "server/build/generate_once.js").exists()
+                File(root, "build/generate_once.js").exists()
             ) return
             root.deleteRecursively()
             root.mkdirs()
