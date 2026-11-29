@@ -313,9 +313,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
         when (DownloadManager.state(v.id)?.status) {
-            DlStatus.QUEUED -> DownloadManager.cancelQueued(v.id)
-            DlStatus.RUNNING, DlStatus.DONE, DlStatus.FAILED, DlStatus.NO_SINGLE,
-            DlStatus.CANCELLED ->
+            // v0.1.12: a tap on a QUEUED row used to cancel it, which
+            // made "tap to look at it" silently kill the queued
+            // download during multi-selection (Yosuke's report).
+            // Taps now always open the detail screen for anything
+            // already selected; cancelling a queued item lives on
+            // that screen's stop button, like a running one.
+            DlStatus.QUEUED, DlStatus.RUNNING, DlStatus.DONE, DlStatus.FAILED,
+            DlStatus.NO_SINGLE, DlStatus.CANCELLED ->
                 openDetail(v)
             null -> DownloadManager.enqueue(v)
         }
@@ -392,7 +397,7 @@ class MainActivity : AppCompatActivity() {
             val st = DownloadManager.state(v.id)
             holder.dl.text = when (st?.status) {
                 null -> ""
-                DlStatus.QUEUED -> "待機中（タップで取消）"
+                DlStatus.QUEUED -> "待機中"
                 DlStatus.RUNNING ->
                     "DL中 ${"%.0f".format(st.percent)}%" +
                         (if (st.totalBytes > 0) " / ${Ui.fmtBytes(st.totalBytes)}" else "") +
