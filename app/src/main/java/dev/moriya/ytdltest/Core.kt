@@ -26,8 +26,14 @@ class App : Application() {
             Python.start(AndroidPlatform(this))
         }
         Bridge.init(filesDir.absolutePath)
-        Dl.init(File(filesDir, "downloads"), applicationInfo.nativeLibraryDir)
+        Dl.init(File(filesDir, "downloads"), applicationInfo.nativeLibraryDir, filesDir)
         DownloadManager.init(File(filesDir, "downloads"), this)
+        // v0.1.17 spike: unpack the bundled bgutil PO Token provider
+        // (assets/bgutil.zip) on a background thread; dl.py enables
+        // it per download once the files are on disk.
+        val files = filesDir
+        val nativeDir = applicationInfo.nativeLibraryDir
+        Thread { Bgutil.extractIfNeeded(files, nativeDir, assets) }.start()
     }
 }
 
@@ -85,7 +91,7 @@ object Dl {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var inited = false
 
-    fun init(dlDir: File, nativeLibDir: String) {
+    fun init(dlDir: File, nativeLibDir: String, filesDir: File) {
         exec.execute {
             try {
                 dlDir.mkdirs()
@@ -99,7 +105,13 @@ object Dl {
                 // libbun.so next to itself). dl.py checks it exists.
                 val bunPath = File(nativeLibDir, "libbunshim.so").absolutePath
                 android.util.Log.i("Dl", "bun shim exists=${File(bunPath).exists()} path=$bunPath")
-                Python.getInstance().getModule("dl").callAttr("init", dlDir.absolutePath, bunPath)
+                // v0.1.17 spike: bgutil provider locations (extraction
+                // may still be running; dl.py checks per download).
+                val bgutilHome = File(filesDir, "bgutil/server").absolutePath
+                val nodePath = File(filesDir, "bgutil/node").absolutePath
+                Python.getInstance().getModule("dl").callAttr(
+                    "init", dlDir.absolutePath, bunPath, bgutilHome, nodePath
+                )
                 inited = true
             } catch (e: Exception) {
                 android.util.Log.e("Dl", "init failed", e)
@@ -123,6 +135,64 @@ object Dl {
                 )
             }
             main.post { cb(root) }
+        }
+    }
+}
+
+/** v0.1.17 spike: unpacks the bundled bgutil-ytdlp-pot-provider
+ * (server tree, production node_modules WITHOUT the canvas native
+ * package -- minting works without it, verified on the VM) from
+ * assets into filesDir/bgutil, and writes the "node" wrapper the
+ * yt-dlp bgutil script provider spawns: the provider requires a
+ * runtime named node whose --version reports >= v22, so the
+ * wrapper answers that one call itself and forwards everything
+ * else to the bundled Bun binary. */
+object Bgutil {
+    private const val VERSION = "2.0.2-spike1"
+
+    fun extractIfNeeded(filesDir: File, nativeLibDir: String, assets: android.content.res.AssetManager) {
+        try {
+            val root = File(filesDir, "bgutil")
+            val marker = File(root, ".version")
+            if (marker.exists() && marker.readText().trim() == VERSION &&
+                File(root, "server/build/generate_once.js").exists()
+            ) return
+            root.deleteRecursively()
+            root.mkdirs()
+            assets.open("bgutil.zip").use { input ->
+                java.util.zip.ZipInputStream(input).use { zip ->
+                    val rootPath = root.canonicalPath
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val out = File(root, entry.name)
+                        if (!out.canonicalPath.startsWith(rootPath)) {
+                            throw SecurityException("zip entry escapes target: ${entry.name}")
+                        }
+                        if (entry.isDirectory) {
+                            out.mkdirs()
+                        } else {
+                            out.parentFile?.mkdirs()
+                            out.outputStream().use { zip.copyTo(it) }
+                        }
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+            val bun = File(nativeLibDir, "libbun.so").absolutePath
+            val wrapper = File(root, "node")
+            wrapper.writeText(
+                "#!/system/bin/sh\n" +
+                    "if [ \$# -eq 1 ] && [ \"\$1\" = \"--version\" ]; then\n" +
+                    "  echo \"v22.0.0\"\n" +
+                    "  exit 0\n" +
+                    "fi\n" +
+                    "exec \"$bun\" \"\$@\"\n"
+            )
+            android.system.Os.chmod(wrapper.absolutePath, 493) // 0755
+            marker.writeText(VERSION)
+            android.util.Log.i("Bgutil", "extracted provider to $root")
+        } catch (e: Exception) {
+            android.util.Log.e("Bgutil", "extract failed", e)
         }
     }
 }

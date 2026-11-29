@@ -14,8 +14,18 @@ One public entry point, download(video_id), which:
 
 If no single-file format at or below 360p exists, the result status is
 "no_single_360" and the format table shows what was offered instead
-(the split-only case). No PO Token provider is configured: whatever
-YouTube/yt-dlp does in the stock configuration is what gets observed.
+(the split-only case).
+
+v0.1.17 spike: a PO Token provider IS configured now -- bgutil
+(script mode, bundled in assets and extracted by the Kotlin side)
+running under the same Bun via a "node" wrapper, after a VM-side
+re-investigation (2026-11-29) showed bgutil mints real PO Tokens
+under Bun, including without the canvas native package. Whether
+tv_samsung requests tokens, whether the on-device mint fits the
+plugin's 20 s timeout, and whether a canvas-less token clears an
+active bot wall are what this spike is on device to find out. When
+the bundle is absent the engine falls back to no provider, as
+before.
 
 v0.1.1: a QuickJS runtime (quickjs-ng, built in CI and bundled via
 jniLibs as libqjs.so) and the yt-dlp-ejs solver package are wired in,
@@ -90,13 +100,25 @@ from pathlib import Path
 
 _DL_DIR: Path | None = None
 _BUN_PATH: str | None = None
+_BGUTIL_HOME: str | None = None
+_NODE_PATH: str | None = None
 
 
-def init(dl_dir: str, bun_path: str | None = None) -> str:
-    global _DL_DIR, _BUN_PATH
+def init(
+    dl_dir: str,
+    bun_path: str | None = None,
+    bgutil_home: str | None = None,
+    node_path: str | None = None,
+) -> str:
+    global _DL_DIR, _BUN_PATH, _BGUTIL_HOME, _NODE_PATH
     _DL_DIR = Path(dl_dir)
     _DL_DIR.mkdir(parents=True, exist_ok=True)
     _BUN_PATH = bun_path if bun_path and Path(bun_path).is_file() else None
+    # v0.1.17 spike: bgutil PO Token provider (script mode). Paths are
+    # stored unconditionally; availability is checked per download
+    # because the Kotlin side extracts the bundle asynchronously.
+    _BGUTIL_HOME = bgutil_home or None
+    _NODE_PATH = node_path or None
     if _BUN_PATH:
         # Bun expects a writable HOME / cache dir; the app process
         # environment has neither set to an app-writable location, so
@@ -146,14 +168,40 @@ def _js_runtime_label() -> str:
     return f"bun ({_BUN_PATH})" if _BUN_PATH else "none"
 
 
+def _pot_available() -> bool:
+    """True once the bgutil bundle has been extracted: the provider
+    script and the node wrapper (which forwards to Bun) both exist."""
+    if not _BGUTIL_HOME or not _NODE_PATH:
+        return False
+    return (
+        Path(_BGUTIL_HOME, "build", "generate_once.js").is_file()
+        and Path(_NODE_PATH).is_file()
+    )
+
+
 def _runtime_params() -> dict:
     # With a JS runtime AND the yt-dlp-ejs solver scripts, yt-dlp can solve
     # the n/signature challenges; verified 2026-11-28 (moto-egress A/B):
     # without them the single-file 360p format (id 18) never appears and
     # only split formats are offered.
+    runtimes: dict = {}
     if _BUN_PATH:
-        return {"js_runtimes": {"bun": {"path": _BUN_PATH}}}
+        runtimes["bun"] = {"path": _BUN_PATH}
+    if _pot_available():
+        # The bgutil script provider looks up a runtime named "node";
+        # the wrapper at that path forwards to Bun (and answers the
+        # provider's node --version probe itself).
+        runtimes["node"] = {"path": _NODE_PATH}
+    if runtimes:
+        return {"js_runtimes": runtimes}
     return {}
+
+
+def _extractor_args() -> dict:
+    args: dict = {"youtube": {"player_client": ["tv_samsung"]}}
+    if _pot_available():
+        args["youtubepot-bgutilscript"] = {"server_home": [_BGUTIL_HOME]}
+    return args
 
 
 class _Cancelled(Exception):
@@ -303,7 +351,8 @@ def download(video_id: str) -> str:
         "ejs_package": _ejs_available(),
     }
     logger.app(
-        f"start js_runtime={_js_runtime_label()} ejs_package={_ejs_available()}"
+        f"start js_runtime={_js_runtime_label()} ejs_package={_ejs_available()} "
+        f"pot_provider={'bgutil:script' if _pot_available() else 'none'}"
     )
     _write_progress(video_id, {"status": "extracting", "percent": 0.0})
 
@@ -355,9 +404,7 @@ def download(video_id: str) -> str:
                 "noplaylist": True,
                 "cachedir": False,
                 **_runtime_params(),
-                "extractor_args": {
-                    "youtube": {"player_client": ["tv_samsung"]},
-                },
+                "extractor_args": _extractor_args(),
                 "outtmpl": outtmpl,
                 "progress_hooks": [hook],
                 "socket_timeout": 30,

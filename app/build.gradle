@@ -12,8 +12,8 @@ android {
         applicationId 'dev.moriya.ytdltest'
         minSdk 26
         targetSdk 35
-        versionCode 17
-        versionName '0.1.16'
+        versionCode 18
+        versionName '0.1.17'
         buildConfigField 'String', 'YTDLP_VERSION', '"2026.11.23"'
         ndk {
             // arm64 for real phones, x86_64 for the CI emulator.
