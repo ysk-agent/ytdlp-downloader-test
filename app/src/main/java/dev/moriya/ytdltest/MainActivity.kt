@@ -218,6 +218,14 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         DownloadManager.addListener(dlListener)
+        // v0.1.14: notifications are fire-and-forget -- while this
+        // screen is stopped (detail screen open, app backgrounded)
+        // its listener is unregistered, so a download that completes
+        // in that window never rebinds its row, and the row keeps
+        // showing a frozen "DL中 N%" even though the download itself
+        // finished normally (Yosuke's report; the videos played
+        // fine). Rebind everything from current state on return.
+        feedAdapter.notifyDataSetChanged()
     }
 
     override fun onStop() {

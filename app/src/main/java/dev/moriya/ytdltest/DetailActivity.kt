@@ -101,6 +101,9 @@ class DetailActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         DownloadManager.addListener(listener)
+        // v0.1.14: same lost-notification window as the feed --
+        // re-render from current state when this screen returns.
+        render()
     }
 
     override fun onStop() {
