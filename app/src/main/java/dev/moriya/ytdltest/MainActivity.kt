@@ -43,6 +43,13 @@ class MainActivity : AppCompatActivity() {
     private var scrollAnchorId: String? = null
     private var scrollAnchorOffset: Int = 0
     private var scrollAnchorPos: Int = 0
+    // v0.1.16: anchors are kept PER GROUP (Yosuke's request) -- the
+    // fields above hold the anchor of [currentGroup]; each group's
+    // anchor is persisted under its own prefs keys, saved when the
+    // group is left and loaded when it becomes current. [displayedGroup]
+    // is the group whose items the adapter currently shows, which
+    // lags [currentGroup] between a switch and the fetch returning.
+    private var displayedGroup: String? = null
     // v0.1.7: refresh only the changed row (a null id means everything).
     // The old listener rebound the whole list on every notification --
     // with the 600 ms progress poller that saturated the UI thread
@@ -183,24 +190,42 @@ class MainActivity : AppCompatActivity() {
         root.addView(feedRv)
         setContentView(root)
 
-        scrollAnchorId = prefs.getString("feed_anchor_id", null)
-        scrollAnchorOffset = prefs.getInt("feed_anchor_offset", 0)
-        scrollAnchorPos = prefs.getInt("feed_anchor_pos", 0)
-
         refreshModeChip()
         loadGroups()
+        loadAnchor(currentGroup)
         refreshGroupChip()
         loadFeed()
     }
 
     override fun onPause() {
-        captureScrollAnchor()
-        getSharedPreferences("settings", 0).edit()
-            .putString("feed_anchor_id", scrollAnchorId)
-            .putInt("feed_anchor_offset", scrollAnchorOffset)
-            .putInt("feed_anchor_pos", scrollAnchorPos)
-            .apply()
+        saveAnchorForDisplayed()
         super.onPause()
+    }
+
+    /** Persists the anchor fields under [group]'s own keys. */
+    private fun persistAnchor(group: String) {
+        getSharedPreferences("settings", 0).edit()
+            .putString("feed_anchor_id_$group", scrollAnchorId)
+            .putInt("feed_anchor_offset_$group", scrollAnchorOffset)
+            .putInt("feed_anchor_pos_$group", scrollAnchorPos)
+            .apply()
+    }
+
+    /** Loads [group]'s persisted anchor into the fields. */
+    private fun loadAnchor(group: String) {
+        val prefs = getSharedPreferences("settings", 0)
+        scrollAnchorId = prefs.getString("feed_anchor_id_$group", null)
+        scrollAnchorOffset = prefs.getInt("feed_anchor_offset_$group", 0)
+        scrollAnchorPos = prefs.getInt("feed_anchor_pos_$group", 0)
+    }
+
+    /** Captures the on-screen position and saves it under the
+     * DISPLAYED group's keys (which may lag the selected group
+     * while a switch fetch is in flight). */
+    private fun saveAnchorForDisplayed() {
+        val g = displayedGroup ?: return
+        captureScrollAnchor()
+        persistAnchor(g)
     }
 
     /** Remembers the first visible row as the scroll anchor. A no-op
@@ -301,16 +326,15 @@ class MainActivity : AppCompatActivity() {
                 dialog.dismiss()
                 val name = groups[which].first
                 if (name == currentGroup) return@setSingleChoiceItems
+                // Per-group anchors (v0.1.16): save where the old
+                // feed was left, then adopt the new group's anchor.
+                saveAnchorForDisplayed()
                 currentGroup = name
                 getSharedPreferences("settings", 0).edit()
                     .putString("feed_group", name).apply()
+                loadAnchor(name)
                 refreshGroupChip()
-                // A different feed: the scroll anchor belongs to the
-                // old one, so the new feed starts at the top.
-                scrollAnchorId = null
-                scrollAnchorPos = 0
-                scrollAnchorOffset = 0
-                loadFeed(keepAnchor = false)
+                loadFeed()
             }
             .setNegativeButton("キャンセル", null)
             .show()
@@ -319,13 +343,18 @@ class MainActivity : AppCompatActivity() {
     private fun currentGroupIds(): List<String> =
         groups.firstOrNull { it.first == currentGroup }?.second ?: emptyList()
 
-    private fun loadFeed(keepAnchor: Boolean = true) {
+    private fun loadFeed() {
         val ids = currentGroupIds()
         if (ids.isEmpty()) {
             status.text = "「$currentGroup」グループのチャンネルがありません"
             return
         }
-        if (keepAnchor) captureScrollAnchor()
+        // Refreshing the group already on screen: fold the latest
+        // on-screen position into its anchor first. On a group
+        // switch the screen still shows the OLD feed, whose anchor
+        // the picker already saved -- capturing here would overwrite
+        // the new group's anchor with the old feed's position.
+        if (displayedGroup == currentGroup) captureScrollAnchor()
         val groupAtCall = currentGroup
         status.text = "$currentGroup ${ids.size} チャンネルの feed を取得中…"
         Bridge.call("feeds", JSONArray(ids).toString()) { data, err ->
@@ -360,7 +389,8 @@ class MainActivity : AppCompatActivity() {
                 .putString(prevKey, items.joinToString("\n") { it.id })
                 .apply()
             feedAdapter.set(items)
-            if (keepAnchor) restoreScrollAnchor()
+            displayedGroup = groupAtCall
+            restoreScrollAnchor()
             status.text = "$groupAtCall feed：全 ${items.size} 件" +
                 when {
                     newCount == null -> ""
