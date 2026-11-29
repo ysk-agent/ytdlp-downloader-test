@@ -20,8 +20,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modeChip: TextView
     private lateinit var parallelValue: TextView
     private lateinit var feedAdapter: FeedAdapter
+    private lateinit var feedRv: RecyclerView
+    private lateinit var feedLm: LinearLayoutManager
     private var economyIds: List<String> = emptyList()
     private var continuous: Boolean = false
+    // Feed scroll position, kept explicitly (v0.1.10): the platform's
+    // automatic RecyclerView state restore does not survive this
+    // screen's lifecycle -- the feed loads asynchronously into an
+    // initially empty adapter, and the activity is liable to be
+    // recreated while the user is in the detail screen or the app
+    // is backgrounded (the download engine makes the process heavy),
+    // so the saved anchor was dropped and the list reopened at the
+    // top. The anchor is the first visible row's videoId (the feed
+    // shifts as new videos arrive, so a bare index is not stable)
+    // plus that row's pixel offset; it is persisted in onPause.
+    private var scrollAnchorId: String? = null
+    private var scrollAnchorOffset: Int = 0
+    private var scrollAnchorPos: Int = 0
     // v0.1.7: refresh only the changed row (a null id means everything).
     // The old listener rebound the whole list on every notification --
     // with the 600 ms progress poller that saturated the UI thread
@@ -143,8 +158,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(status)
 
         feedAdapter = FeedAdapter()
-        val rv = RecyclerView(this).apply {
-            layoutManager = LinearLayoutManager(this@MainActivity)
+        feedLm = LinearLayoutManager(this)
+        feedRv = RecyclerView(this).apply {
+            layoutManager = feedLm
             adapter = feedAdapter
             setPadding(dp(12), 0, dp(12), dp(8))
             clipToPadding = false
@@ -152,12 +168,51 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
             )
         }
-        root.addView(rv)
+        root.addView(feedRv)
         setContentView(root)
+
+        scrollAnchorId = prefs.getString("feed_anchor_id", null)
+        scrollAnchorOffset = prefs.getInt("feed_anchor_offset", 0)
+        scrollAnchorPos = prefs.getInt("feed_anchor_pos", 0)
 
         refreshModeChip()
         loadEconomyIds()
         loadFeed()
+    }
+
+    override fun onPause() {
+        captureScrollAnchor()
+        getSharedPreferences("settings", 0).edit()
+            .putString("feed_anchor_id", scrollAnchorId)
+            .putInt("feed_anchor_offset", scrollAnchorOffset)
+            .putInt("feed_anchor_pos", scrollAnchorPos)
+            .apply()
+        super.onPause()
+    }
+
+    /** Remembers the first visible row as the scroll anchor. A no-op
+     * when the list is empty (e.g. right after recreation, before
+     * the feed arrives), so a previously persisted anchor survives. */
+    private fun captureScrollAnchor() {
+        if (!::feedLm.isInitialized) return
+        val pos = feedLm.findFirstVisibleItemPosition()
+        if (pos == RecyclerView.NO_POSITION) return
+        val id = feedAdapter.idAt(pos) ?: return
+        scrollAnchorId = id
+        scrollAnchorOffset =
+            (feedLm.findViewByPosition(pos)?.top ?: 0) - feedRv.paddingTop
+        scrollAnchorPos = pos
+    }
+
+    /** Scrolls back to the anchor after the feed (re)loads: by
+     * videoId when it is still in the feed, else by the saved index
+     * clamped into range. */
+    private fun restoreScrollAnchor() {
+        if (feedAdapter.itemCount == 0) return
+        val byId = scrollAnchorId?.let { feedAdapter.indexOf(it) } ?: -1
+        val idx = if (byId >= 0) byId
+            else scrollAnchorPos.coerceIn(0, feedAdapter.itemCount - 1)
+        feedRv.post { feedLm.scrollToPositionWithOffset(idx, scrollAnchorOffset) }
     }
 
     override fun onStart() {
@@ -220,7 +275,9 @@ class MainActivity : AppCompatActivity() {
             }
             val errors = data.optJSONObject("errors")
             val errCount = errors?.length() ?: 0
+            captureScrollAnchor()
             feedAdapter.set(items)
+            restoreScrollAnchor()
             status.text = "経済 feed：最新 ${items.size} 件" +
                 if (errCount > 0) "（${errCount} チャンネル取得失敗）" else ""
         }
@@ -270,6 +327,10 @@ class MainActivity : AppCompatActivity() {
             val pos = items.indexOfFirst { it.id == videoId }
             if (pos >= 0) notifyItemChanged(pos)
         }
+
+        fun idAt(pos: Int): String? = items.getOrNull(pos)?.id
+
+        fun indexOf(videoId: String): Int = items.indexOfFirst { it.id == videoId }
 
         override fun getItemCount() = items.size
 
