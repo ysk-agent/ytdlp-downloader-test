@@ -363,6 +363,7 @@ class MainActivity : AppCompatActivity() {
         // the new group's anchor with the old feed's position.
         if (displayedGroup == currentGroup) captureScrollAnchor()
         val groupAtCall = currentGroup
+        status.setTextColor(Ui.MUTED)
         status.text = "feed を取得中…"
         Bridge.call("feeds", JSONArray(ids).toString()) { data, err ->
             // A group switch during the fetch starts its own load;
@@ -398,12 +399,18 @@ class MainActivity : AppCompatActivity() {
             feedAdapter.set(items)
             displayedGroup = groupAtCall
             restoreScrollAnchor()
-            // v0.1.19 (Yosuke): no item/new counts in the status
-            // line -- it stays empty on success and only reports
-            // channel fetch failures. (newCount is still computed
-            // and persisted above; it is just no longer rendered.)
-            status.text =
-                if (errCount > 0) "${errCount} チャンネル取得失敗" else ""
+            // v0.1.19 removed the counts; v0.1.20 brings back the
+            // one Yosuke actually wants -- how many videos are new
+            // since the previous refresh -- in the accent colour.
+            // The total count stays removed. Channel fetch failures
+            // are appended after it.
+            val newText =
+                if (newCount != null && newCount > 0) "新しい動画 ${newCount} 件" else ""
+            status.setTextColor(if (newText.isNotEmpty()) Ui.ACCENT else Ui.MUTED)
+            status.text = listOfNotNull(
+                newText.ifEmpty { null },
+                if (errCount > 0) "${errCount} チャンネル取得失敗" else null,
+            ).joinToString(" / ")
         }
     }
 
