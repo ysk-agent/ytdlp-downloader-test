@@ -184,6 +184,13 @@ class MainActivity : AppCompatActivity() {
         feedRv = RecyclerView(this).apply {
             layoutManager = feedLm
             adapter = feedAdapter
+            // Progress updates rebind the downloading row on
+            // every poll tick; the default item animator
+            // crossfades the whole row on each change, which
+            // reads as a flash. Progress should just update
+            // in place, so change animations are off.
+            (itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)
+                ?.supportsChangeAnimations = false
             setPadding(dp(12), 0, dp(12), dp(8))
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
