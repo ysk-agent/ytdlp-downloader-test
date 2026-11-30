@@ -113,14 +113,17 @@ class MainActivity : AppCompatActivity() {
         controls.addView(modeChip, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(8) })
-        val refresh = Ui.chip(this, "feed 更新").apply {
+        // v0.1.19 (Yosuke): refresh is icon-only, and the row drops
+        // the "最大並列" label -- with the old label text the row
+        // overflowed the screen width and the parallel stepper was
+        // pushed off-screen and invisible.
+        val refresh = Ui.chip(this, "↻").apply {
             setOnClickListener { loadFeed() }
         }
         controls.addView(refresh, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { marginStart = dp(8) })
         controls.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        controls.addView(Ui.text(this, "最大並列", 13f, Ui.MUTED))
         val minus = Ui.chip(this, "−").apply {
             setOnClickListener { stepParallel(-1) }
         }
@@ -272,7 +275,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshModeChip() {
-        modeChip.text = if (continuous) "連続選択：ON" else "連続選択：OFF"
+        // v0.1.19 (Yosuke): no ON/OFF text -- the chip's colour
+        // (accent when on, surface when off) carries the state.
+        modeChip.text = "連続選択"
         modeChip.background = Ui.rounded(if (continuous) Ui.ACCENT else Ui.SURFACE, 16, this)
         modeChip.setTextColor(if (continuous) 0xFF000000.toInt() else Ui.TEXT)
     }
@@ -312,7 +317,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshGroupChip() {
         val n = groups.firstOrNull { it.first == currentGroup }?.second?.size ?: 0
-        groupChip.text = "$currentGroup（$n）▾"
+        // v0.1.19 (Yosuke): no channel count after the feed name;
+        // counts stay in the picker dialog where they aid choosing.
+        groupChip.text = "$currentGroup ▾"
     }
 
     private fun showGroupPicker() {
@@ -356,7 +363,7 @@ class MainActivity : AppCompatActivity() {
         // the new group's anchor with the old feed's position.
         if (displayedGroup == currentGroup) captureScrollAnchor()
         val groupAtCall = currentGroup
-        status.text = "$currentGroup ${ids.size} チャンネルの feed を取得中…"
+        status.text = "feed を取得中…"
         Bridge.call("feeds", JSONArray(ids).toString()) { data, err ->
             // A group switch during the fetch starts its own load;
             // this stale result must not overwrite the new feed.
@@ -391,13 +398,12 @@ class MainActivity : AppCompatActivity() {
             feedAdapter.set(items)
             displayedGroup = groupAtCall
             restoreScrollAnchor()
-            status.text = "$groupAtCall feed：全 ${items.size} 件" +
-                when {
-                    newCount == null -> ""
-                    newCount > 0 -> "（前回更新より新しい動画 ${newCount} 件）"
-                    else -> "（新着なし）"
-                } +
-                if (errCount > 0) "（${errCount} チャンネル取得失敗）" else ""
+            // v0.1.19 (Yosuke): no item/new counts in the status
+            // line -- it stays empty on success and only reports
+            // channel fetch failures. (newCount is still computed
+            // and persisted above; it is just no longer rendered.)
+            status.text =
+                if (errCount > 0) "${errCount} チャンネル取得失敗" else ""
         }
     }
 
