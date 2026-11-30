@@ -306,6 +306,73 @@ def _single_file_candidates(formats):
     return out
 
 
+# --- tagger-v0.1-rules, ported from the player (Tagger.kt) --------
+# Yosuke's direction (2026-11-30): tagging belongs on the download
+# side, where the full extraction info exists. The vocabulary and
+# the title/channel scoring are the player's v0.1 rules verbatim;
+# description / source_tags / categories act as weaker evidence
+# that can only propose candidates title+channel missed (they
+# never reach the 0.75 auto-apply threshold on their own).
+_TAG_MODEL = "tagger-v0.1-rules"
+_TAG_RULES: list[tuple[str, list[str]]] = [
+    ("料理", ["料理", "レシピ", "ご飯", "丼", "カレー", "ラーメン", "寿司",
+              "チヂミ", "ドリア", "豚汁", "ハンバーグ", "ジェノベーゼ",
+              "パスタ", "中華", "シェフ", "キッチン", "食堂", "グルメ",
+              "魚料理", "肉料理", "作り方", "レシピ動画"]),
+    ("投資", ["投資", "株", "ETF", "半導体", "決算", "日経", "指数",
+              "マーケット", "相場", "ポートフォリオ", "配当"]),
+    ("経済", ["経済", "金融", "FOMC", "金利", "インフレ", "為替", "円安", "円高"]),
+    ("音楽", ["音楽", "ライブ", "弾き語り", "カバー曲", "歌ってみた", "MV", "コンサート"]),
+    ("ゲーム", ["ゲーム", "実況プレイ", "プレイ動画", "攻略"]),
+    ("テクノロジー", ["AI", "プログラミング", "Android", "iPhone", "ガジェット", "PC", "スマホ"]),
+    ("スポーツ", ["野球", "サッカー", "ゴルフ", "筋トレ", "テニス", "マラソン"]),
+    ("旅行", ["旅行", "温泉", "ホテル", "絶景", "観光"]),
+    ("ニュース", ["ニュース", "速報", "解説", "記者会見"]),
+]
+_TAG_CATEGORY_MAP = {
+    "Music": "音楽",
+    "Gaming": "ゲーム",
+    "Sports": "スポーツ",
+    "Travel & Events": "旅行",
+    "News & Politics": "ニュース",
+    "Science & Technology": "テクノロジー",
+}
+
+
+def _tag_candidates(title, channel, description, source_tags, categories):
+    title = title or ""
+    channel = channel or ""
+    description = description or ""
+    src = " ".join(source_tags or [])
+    scores: dict[str, float] = {}
+    for tag, keywords in _TAG_RULES:
+        title_hits = sum(1 for k in keywords if k in title)
+        channel_hit = any(k in channel for k in keywords)
+        if title_hits or channel_hit:
+            if channel_hit and title_hits:
+                score = 0.95
+            elif channel_hit:
+                score = 0.90
+            else:
+                score = 0.55 + 0.15 * (title_hits - 1)
+            scores[tag] = min(score, 0.95)
+            continue
+        weak = 0.0
+        if any(k in description for k in keywords):
+            weak = max(weak, 0.60)
+        if any(k in src for k in keywords):
+            weak = max(weak, 0.65)
+        if weak:
+            scores[tag] = weak
+    for cat in categories or []:
+        mapped = _TAG_CATEGORY_MAP.get(cat)
+        if mapped and scores.get(mapped, 0.0) < 0.70:
+            scores[mapped] = 0.70
+    out = [{"tag": t, "score": round(s, 2)} for t, s in scores.items()]
+    out.sort(key=lambda c: -c["score"])
+    return out[:8]
+
+
 def download(video_id: str) -> str:
     assert _DL_DIR is not None, "dl.init() not called"
     import yt_dlp
@@ -421,6 +488,49 @@ def download(video_id: str) -> str:
             base["upload_date"] = info.get("upload_date")
             base["webpage_url"] = info.get("webpage_url") or url
             base["duration"] = info.get("duration")
+            # v0.1.21: the v2 embed material (priority order from
+            # yt-player-ux-research/ytdlp-info-fields.md). Every
+            # field is optional in the info dict -- pick up only
+            # what is actually there.
+            desc = info.get("description") or ""
+            base["description"] = desc[:2000]
+            base["source_tags"] = (info.get("tags") or [])[:50]
+            base["categories"] = info.get("categories") or []
+            chapters = info.get("chapters") or []
+            if chapters:
+                base["chapters"] = [
+                    {
+                        "start_time": c.get("start_time"),
+                        "end_time": c.get("end_time"),
+                        "title": c.get("title"),
+                    }
+                    for c in chapters[:200]
+                ]
+            subs = sorted((info.get("subtitles") or {}).keys())
+            if subs:
+                base["subtitle_langs"] = subs
+            auto_caps = sorted((info.get("automatic_captions") or {}).keys())
+            if auto_caps:
+                base["auto_caption_langs"] = auto_caps
+            for key in ("view_count", "like_count", "comment_count"):
+                if info.get(key) is not None:
+                    base[key] = info.get(key)
+            for key in ("track", "artist", "album"):
+                if info.get(key):
+                    base[key] = info.get(key)
+            if info.get("heatmap"):
+                base["heatmap"] = info["heatmap"]
+            if info.get("thumbnail"):
+                base["thumbnail"] = info["thumbnail"]
+            # Tag candidates are generated ONCE, here, with the
+            # full info available; the player reads them from the
+            # embedded record instead of re-deriving them.
+            base["tags"] = _tag_candidates(
+                base.get("title"), base.get("uploader"),
+                base["description"], base["source_tags"],
+                base["categories"],
+            )
+            base["tag_model"] = _TAG_MODEL
             base["formats_table"] = _fmt_table(formats)
             base["format_count"] = len(formats)
             logger.app(

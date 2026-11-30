@@ -45,8 +45,15 @@ object Publisher {
             .ifBlank { fallbackChannel ?: "" }
 
         // 1) In-file metadata (JSON record + standard atoms).
-        val json = JSONObject()
-            .put("v", 1)
+        // v=2 (v0.1.21): the record also carries what dl.py picked
+        // up from the extraction info -- description, the source
+        // tags/categories, chapters, caption language lists,
+        // engagement counts, music fields, heatmap, thumbnail --
+        // plus the tag candidates generated once on this side.
+        // Every v2 field is optional: absent in data, absent in
+        // the record.
+        val record = JSONObject()
+            .put("v", 2)
             .put("id", videoId)
             .put("title", title)
             .put("channel", channel)
@@ -59,7 +66,18 @@ object Publisher {
             .put("downloaded_at",
                 SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
                     .format(Date()))
-            .toString()
+        for (key in listOf(
+            "description", "source_tags", "categories", "chapters",
+            "subtitle_langs", "auto_caption_langs",
+            "view_count", "like_count", "comment_count",
+            "track", "artist", "album", "heatmap", "thumbnail",
+            "tags", "tag_model",
+        )) {
+            if (data.has(key) && !data.isNull(key)) {
+                record.put(key, data.get(key))
+            }
+        }
+        val json = record.toString()
         try {
             Mp4Meta.embed(file, title, channel, json)
         } catch (e: Exception) {
