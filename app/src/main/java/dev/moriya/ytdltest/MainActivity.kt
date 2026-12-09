@@ -30,6 +30,10 @@ class MainActivity : AppCompatActivity() {
     private var groups: List<Pair<String, List<String>>> = emptyList()
     private var currentGroup: String = ""
     private var continuous: Boolean = false
+    // Feed fetch parallelism (v0.1.22): Yosuke's knob, adjusted in
+    // the group picker. Higher is faster but trips YouTube's
+    // per-IP RSS rate limit sooner; the client retries 429/503.
+    private var feedParallel: Int = 32
     // Feed scroll position, kept explicitly (v0.1.10): the platform's
     // automatic RecyclerView state restore does not survive this
     // screen's lifecycle -- the feed loads asynchronously into an
@@ -63,6 +67,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("settings", 0)
         continuous = prefs.getBoolean("continuous", false)
         DownloadManager.maxParallel = prefs.getInt("max_parallel", 4)
+        feedParallel = prefs.getInt("feed_parallel", 32)
 
         // The background-download foreground service posts a progress
         // notification; Android 13+ needs the runtime permission for
@@ -334,24 +339,67 @@ class MainActivity : AppCompatActivity() {
         val labels = groups.map { "${it.first}（${it.second.size} チャンネル）" }
             .toTypedArray()
         val checked = groups.indexOfFirst { it.first == currentGroup }
-        android.app.AlertDialog.Builder(this)
+        // v0.1.22: the picker also carries the feed-parallel
+        // stepper. Refresh speed vs YouTube's per-IP RSS rate
+        // limit is Yosuke's trade-off to set, so the knob lives
+        // where the feed itself is chosen. Changes persist (and
+        // take effect) immediately.
+        val valueTv = Ui.text(this, feedParallel.toString(), 15f, Ui.TEXT, true)
+            .apply { setPadding(dp(10), 0, dp(10), 0) }
+        fun stepFeedParallel(delta: Int) {
+            feedParallel = (feedParallel + delta).coerceIn(4, 64)
+            valueTv.text = feedParallel.toString()
+            getSharedPreferences("settings", 0).edit()
+                .putInt("feed_parallel", feedParallel).apply()
+        }
+        val stepperRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+            addView(Ui.text(this@MainActivity, "フィード並列", 15f, Ui.TEXT),
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Ui.chip(this@MainActivity, "−").apply {
+                setOnClickListener { stepFeedParallel(-4) }
+            })
+            addView(valueTv)
+            addView(Ui.chip(this@MainActivity, "＋").apply {
+                setOnClickListener { stepFeedParallel(4) }
+            })
+        }
+        val list = android.widget.ListView(this).apply {
+            choiceMode = android.widget.ListView.CHOICE_MODE_SINGLE
+            adapter = android.widget.ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_list_item_single_choice,
+                labels,
+            )
+            setItemChecked(checked, true)
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(stepperRow)
+            addView(list)
+        }
+        val dialog = android.app.AlertDialog.Builder(this)
             .setTitle("フィードのグループ")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                dialog.dismiss()
-                val name = groups[which].first
-                if (name == currentGroup) return@setSingleChoiceItems
-                // Per-group anchors (v0.1.16): save where the old
-                // feed was left, then adopt the new group's anchor.
-                saveAnchorForDisplayed()
-                currentGroup = name
-                getSharedPreferences("settings", 0).edit()
-                    .putString("feed_group", name).apply()
-                loadAnchor(name)
-                refreshGroupChip()
-                loadFeed()
-            }
+            .setView(container)
             .setNegativeButton("キャンセル", null)
-            .show()
+            .create()
+        list.setOnItemClickListener { _, _, which, _ ->
+            dialog.dismiss()
+            val name = groups[which].first
+            if (name == currentGroup) return@setOnItemClickListener
+            // Per-group anchors (v0.1.16): save where the old
+            // feed was left, then adopt the new group's anchor.
+            saveAnchorForDisplayed()
+            currentGroup = name
+            getSharedPreferences("settings", 0).edit()
+                .putString("feed_group", name).apply()
+            loadAnchor(name)
+            refreshGroupChip()
+            loadFeed()
+        }
+        dialog.show()
     }
 
     private fun currentGroupIds(): List<String> =
@@ -372,7 +420,7 @@ class MainActivity : AppCompatActivity() {
         val groupAtCall = currentGroup
         status.setTextColor(Ui.MUTED)
         status.text = "feed を取得中…"
-        Bridge.call("feeds", JSONArray(ids).toString()) { data, err ->
+        Bridge.call("feeds", JSONArray(ids).toString(), feedParallel) { data, err ->
             // A group switch during the fetch starts its own load;
             // this stale result must not overwrite the new feed.
             if (groupAtCall != currentGroup) return@call

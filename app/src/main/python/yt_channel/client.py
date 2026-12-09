@@ -45,6 +45,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -626,13 +627,35 @@ class YoutubeChannelClient:
 
     async def feed(self, channel_id: str) -> ChannelFeed:
         assert self._feed_client is not None
-        resp = await self._feed_client.get(FEED_URL.format(channel_id))
-        if resp.status_code == 404:
-            raise ChannelNotFoundError(f"no feed for channel: {channel_id}")
-        if resp.status_code == 429:
-            raise GateError("rate limited (HTTP 429)")
-        resp.raise_for_status()
-        return parse_feed(channel_id, resp.text)
+        # YouTube's RSS endpoint rate-limits per IP in bursts
+        # (measured 2026-12-09: after the first request or two,
+        # every fetch from the same IP returns 503, and the limit
+        # clears after a short pause). 429/503 and transport
+        # errors are therefore retried with backoff -- 3 attempts
+        # total, ~1.5 s then ~4 s plus jitter. 404 stays an
+        # immediate ChannelNotFoundError.
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(
+                    (1.5, 4.0)[attempt - 1] + random.uniform(0, 0.5)
+                )
+            try:
+                resp = await self._feed_client.get(FEED_URL.format(channel_id))
+            except httpx.TransportError as e:
+                last_exc = e
+                continue
+            if resp.status_code == 404:
+                raise ChannelNotFoundError(f"no feed for channel: {channel_id}")
+            if resp.status_code in (429, 503):
+                last_exc = GateError(
+                    f"feed gated (HTTP {resp.status_code})"
+                )
+                continue
+            resp.raise_for_status()
+            return parse_feed(channel_id, resp.text)
+        assert last_exc is not None
+        raise last_exc
 
     async def feeds(
         self, channel_ids: list[str], concurrency: int = 32

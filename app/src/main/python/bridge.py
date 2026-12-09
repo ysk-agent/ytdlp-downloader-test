@@ -64,9 +64,10 @@ def _run(coro_fn) -> str:
         return _err(e)
 
 
-def feeds(channel_ids_json: str) -> str:
+def feeds(channel_ids_json: str, concurrency: int = 32) -> str:
     """Parallel feed batch. Returns a flat item list sorted newest first,
-    each item carrying its channel name, plus per-channel error types."""
+    each item carrying its channel name, plus per-channel error types.
+    The concurrency is the UI's feed-parallel knob (v0.1.22)."""
 
     async def go():
         from yt_channel import YoutubeChannelClient
@@ -75,7 +76,9 @@ def feeds(channel_ids_json: str) -> str:
         async with YoutubeChannelClient(
             hl="ja", gl="JP", state_file=_state("yt_channel")
         ) as c:
-            feed_map, errors = await c.feeds(ids)
+            feed_map, errors = await c.feeds(
+                ids, concurrency=max(1, int(concurrency))
+            )
             items = []
             for cid, feed in feed_map.items():
                 for item in feed.items:
