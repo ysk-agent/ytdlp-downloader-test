@@ -1,0 +1,34 @@
+<!-- v0.1.23: shown next to the green 完了 status when the published
+     file is still saved on the device. Download arrow into a tray
+     (same green as the 完了 text, Ui.OK #7AE08A) with a check
+     overlaid at the bottom right. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Down arrow -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF7AE08A"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M12,3 L12,12 M8,9 L12,13 L16,9" />
+    <!-- Tray -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF7AE08A"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M5,15 L5,19 A1,1 0 0 0 6,20 L18,20 A1,1 0 0 0 19,19 L19,15" />
+    <!-- Check, overlaid at the bottom right -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFF5F5F7"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M14.5,16.5 L17,19 L21,14.5" />
+</vector>

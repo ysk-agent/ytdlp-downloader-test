@@ -544,10 +544,32 @@ class MainActivity : AppCompatActivity() {
             }
             val title = Ui.text(ctx, "", 14f, Ui.TEXT, true).apply { maxLines = 2 }
             val meta = Ui.text(ctx, "", 12f, Ui.MUTED).apply { setPadding(0, ctx.dp(3), 0, 0) }
-            val dl = Ui.text(ctx, "", 12f, Ui.MUTED).apply { setPadding(0, ctx.dp(3), 0, 0) }
-            col.addView(title); col.addView(meta); col.addView(dl)
+            // Status row (v0.1.23): the saved-on-device icon sits next
+            // to the status text, visible only when the DONE file is
+            // still present on the device.
+            val dlRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                setPadding(0, ctx.dp(3), 0, 0)
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val savedIcon = ImageView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ctx.dp(14), ctx.dp(14)).apply {
+                    marginEnd = ctx.dp(4)
+                }
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageResource(R.drawable.ic_saved_on_device)
+                visibility = View.GONE
+            }
+            val dl = Ui.text(ctx, "", 12f, Ui.MUTED).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            dlRow.addView(savedIcon); dlRow.addView(dl)
+            col.addView(title); col.addView(meta); col.addView(dlRow)
             rootRow.addView(col)
-            return Holder(rootRow, iv, title, meta, dl)
+            return Holder(rootRow, iv, title, meta, dl, savedIcon)
         }
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
@@ -580,6 +602,12 @@ class MainActivity : AppCompatActivity() {
                     null, DlStatus.CANCELLED -> Ui.MUTED
                 }
             )
+            // v0.1.23: the saved-on-device icon marks a DONE row whose
+            // file is still on the device; a downloaded-then-deleted
+            // row keeps its green 完了 with no icon. Set on every
+            // bind (recycled rows must not keep a stale icon).
+            holder.savedIcon.visibility =
+                if (st?.status == DlStatus.DONE && st.filePresent) View.VISIBLE else View.GONE
             holder.root.setOnClickListener { onRowTap(v) }
         }
 
@@ -589,6 +617,7 @@ class MainActivity : AppCompatActivity() {
             val title: TextView,
             val meta: TextView,
             val dl: TextView,
+            val savedIcon: ImageView,
         ) : RecyclerView.ViewHolder(root)
     }
 }

@@ -29,6 +29,12 @@ data class DlState(
     /** MediaStore Uri once the file is published (v0.1.9); [path]
      * then holds the human-readable "Movies/YT Offline/…" path. */
     val mediaUri: String? = null,
+    /** Whether the published file is still on the device (v0.1.23).
+     * The DONE flag is durable -- it survives the file being deleted
+     * (e.g. watched, then deleted) -- but this says whether the file
+     * itself is still saved. Seeded true at load; corrected by the
+     * startup reconciliation. */
+    val filePresent: Boolean = false,
 )
 
 /** Download manager. The queue itself is in-memory (a persistent
@@ -71,8 +77,9 @@ object DownloadManager {
         dlDir = dir
         if (ctx != null) appContext = ctx.applicationContext
         // Seed DONE states from the durable record, then reconcile
-        // against reality off-thread (a record whose published file
-        // was deleted outside the app loses its flag).
+        // file presence off-thread (v0.1.23: the record -- and its
+        // green 完了 -- stays even if the file was deleted; only the
+        // filePresent flag is corrected).
         val loaded = DownloadedStore.load(dir)
         synchronized(lock) {
             for (r in loaded) {
@@ -106,6 +113,9 @@ object DownloadManager {
         mediaUri = mediaUri,
         title = title,
         channelName = channelName,
+        // Seeded present; reconcileRecords() corrects it shortly
+        // after startup if the file is actually gone.
+        filePresent = true,
     )
 
     /** Records a finished download durably. Call on ioExec: it
@@ -133,10 +143,14 @@ object DownloadManager {
         }
     }
 
-    /** Drops records whose file no longer exists: for published
-     * files, one MediaStore query over our relative path (indexed,
-     * O(1) round trips regardless of file count); for internal
-     * files, an existence check. Runs on ioExec at startup. */
+    /** Corrects [DlState.filePresent] per record (v0.1.23): for
+     * published files, one MediaStore query over our relative path
+     * (indexed, O(1) round trips regardless of file count); for
+     * internal files, an existence check. Records are NEVER deleted
+     * here -- a file deleted after being watched keeps its durable
+     * 完了 flag; only the presence icon goes away. Runs on ioExec at
+     * startup. Notifies listeners if any presence changed, so feed
+     * rows refresh their icon. */
     private fun reconcileRecords(ctx: android.content.Context) {
         val existingIds = HashSet<Long>()
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
@@ -152,37 +166,31 @@ object DownloadManager {
                     while (c.moveToNext()) existingIds.add(c.getLong(0))
                 }
             } catch (e: Exception) {
-                // If the query itself fails, trust the records as-is
-                // rather than wiping flags on a transient error.
+                // If the query itself fails, trust the seeded
+                // filePresent=true rather than hiding icons on a
+                // transient error.
                 android.util.Log.w("DownloadManager", "reconcile query failed", e)
                 return
             }
         }
-        val dead = mutableListOf<String>()
         val snapshot = synchronized(lock) { records.values.toList() }
-        for (r in snapshot) {
-            val alive = if (r.mediaUri != null) {
-                val id = r.mediaUri.substringAfterLast('/').toLongOrNull()
-                id != null && id in existingIds
-            } else {
-                r.path != null && File(r.path).exists()
+        var changed = false
+        synchronized(lock) {
+            for (r in snapshot) {
+                val present = if (r.mediaUri != null) {
+                    val id = r.mediaUri.substringAfterLast('/').toLongOrNull()
+                    id != null && id in existingIds
+                } else {
+                    r.path != null && File(r.path).exists()
+                }
+                val st = states[r.videoId]
+                if (st != null && st.status == DlStatus.DONE && st.filePresent != present) {
+                    states[r.videoId] = st.copy(filePresent = present)
+                    changed = true
+                }
             }
-            if (!alive) dead.add(r.videoId)
         }
-        if (dead.isEmpty()) return
-        val dir = dlDir ?: return
-        val remaining = synchronized(lock) {
-            for (id in dead) {
-                records.remove(id)
-                val st = states[id]
-                if (st != null && st.status == DlStatus.DONE) states.remove(id)
-            }
-            records.values.toList()
-        }
-        try {
-            DownloadedStore.save(dir, remaining)
-        } catch (e: Exception) { /* best-effort */ }
-        notifyListeners(null)
+        if (changed) notifyListeners(null)
     }
 
     fun addListener(l: (String?) -> Unit) { synchronized(lock) { listeners.add(l) } }
@@ -380,6 +388,7 @@ object DownloadManager {
                         log = data.optString("log"),
                         title = prevTitle,
                         channelName = prevChannel,
+                        filePresent = true,
                     )
                     synchronized(lock) {
                         states[videoId] = done
@@ -416,6 +425,9 @@ object DownloadManager {
                         formatsTable = data.optString("formats_table"),
                         log = data.optString("log"),
                         title = synchronized(lock) { states[videoId]?.title },
+                        // Non-publish path (no app context): the file
+                        // itself was just written, so it is present.
+                        filePresent = true,
                     )
                     else -> DlState(
                         videoId = videoId,
