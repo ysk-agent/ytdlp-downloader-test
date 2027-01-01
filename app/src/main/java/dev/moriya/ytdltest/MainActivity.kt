@@ -2,6 +2,8 @@ package dev.moriya.ytdltest
 
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -30,10 +32,18 @@ class MainActivity : AppCompatActivity() {
     private var groups: List<Pair<String, List<String>>> = emptyList()
     private var currentGroup: String = ""
     private var continuous: Boolean = false
-    // Feed fetch parallelism (v0.1.22): Yosuke's knob, adjusted in
-    // the group picker. Higher is faster but trips YouTube's
-    // per-IP RSS rate limit sooner; the client retries 429/503.
-    private var feedParallel: Int = 32
+    // v0.1.26: feed refreshes in flight (a counter, not a boolean --
+    // a stale result for the previous group must not clear the flag
+    // while the new group's fetch is still running). The auto-refresh
+    // loop only fires while this is zero.
+    private var feedInFlight = 0
+    // v0.1.26: when the last feed refresh (manual or automatic,
+    // success or failure) completed. The auto-refresh timer fires at
+    // most once per interval, measured from here, so it never
+    // hammers a gated endpoint or fights the user's own refreshes.
+    private var lastFeedRefreshMs: Long = 0
+    private val autoRefreshHandler = Handler(Looper.getMainLooper())
+    private var autoRefreshRunnable: Runnable? = null
     // Feed scroll position, kept explicitly (v0.1.10): the platform's
     // automatic RecyclerView state restore does not survive this
     // screen's lifecycle -- the feed loads asynchronously into an
@@ -67,7 +77,7 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("settings", 0)
         continuous = prefs.getBoolean("continuous", false)
         DownloadManager.maxParallel = prefs.getInt("max_parallel", 4)
-        feedParallel = prefs.getInt("feed_parallel", 32)
+        lastFeedRefreshMs = prefs.getLong("feed_last_refresh_ms", 0)
 
         // The background-download foreground service posts a progress
         // notification; Android 13+ needs the runtime permission for
@@ -96,6 +106,15 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         header.addView(Ui.text(this, "v${BuildConfig.VERSION_NAME} / yt-dlp ${BuildConfig.YTDLP_VERSION}", 11.5f, Ui.MUTED))
+        // v0.1.26: settings live on their own screen now (feed
+        // parallelism + auto-refresh interval).
+        header.addView(Ui.chip(this, "⚙").apply {
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+            }
+        }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(8) })
         root.addView(header)
 
         // Controls: continuous-selection toggle, max-parallel stepper, refresh.
@@ -209,6 +228,10 @@ class MainActivity : AppCompatActivity() {
         loadGroups()
         loadAnchor(currentGroup)
         refreshGroupChip()
+        // v0.1.26: show the last good feed immediately (persisted per
+        // group), then refresh in the background -- the list is never
+        // blank while a fetch is running.
+        restoreFeedCache(currentGroup)
         loadFeed()
     }
 
@@ -279,11 +302,49 @@ class MainActivity : AppCompatActivity() {
         // finished normally (Yosuke's report; the videos played
         // fine). Rebind everything from current state on return.
         feedAdapter.notifyDataSetChanged()
+        // v0.1.26: foreground-only auto-refresh -- refresh at once if
+        // the feed is stale (a manual refresh already running counts
+        // as fresh), then let the 60 s loop take over.
+        maybeAutoRefresh()
+        startAutoRefreshLoop()
     }
 
     override fun onStop() {
+        stopAutoRefreshLoop()
         DownloadManager.removeListener(dlListener)
         super.onStop()
+    }
+
+    /** One auto-refresh check: fires only when the interval is set,
+     * no refresh is in flight, and at least one interval has passed
+     * since the last completed refresh. */
+    private fun maybeAutoRefresh() {
+        val minutes = getSharedPreferences("settings", 0)
+            .getInt("auto_refresh_minutes", 0)
+        if (minutes <= 0 || feedInFlight > 0) return
+        if (System.currentTimeMillis() - lastFeedRefreshMs >= minutes * 60_000L) {
+            loadFeed()
+        }
+    }
+
+    /** Foreground-only timer (v0.1.26): a 60 s check loop, started in
+     * onStart and stopped in onStop. No WorkManager, no background
+     * refresh -- the app only refreshes while it is on screen. */
+    private fun startAutoRefreshLoop() {
+        stopAutoRefreshLoop()
+        val runnable = object : Runnable {
+            override fun run() {
+                maybeAutoRefresh()
+                autoRefreshHandler.postDelayed(this, 60_000L)
+            }
+        }
+        autoRefreshRunnable = runnable
+        autoRefreshHandler.postDelayed(runnable, 60_000L)
+    }
+
+    private fun stopAutoRefreshLoop() {
+        autoRefreshRunnable?.let { autoRefreshHandler.removeCallbacks(it) }
+        autoRefreshRunnable = null
     }
 
     private fun refreshModeChip() {
@@ -339,33 +400,8 @@ class MainActivity : AppCompatActivity() {
         val labels = groups.map { "${it.first}（${it.second.size} チャンネル）" }
             .toTypedArray()
         val checked = groups.indexOfFirst { it.first == currentGroup }
-        // v0.1.22: the picker also carries the feed-parallel
-        // stepper. Refresh speed vs YouTube's per-IP RSS rate
-        // limit is Yosuke's trade-off to set, so the knob lives
-        // where the feed itself is chosen. Changes persist (and
-        // take effect) immediately.
-        val valueTv = Ui.text(this, feedParallel.toString(), 15f, Ui.TEXT, true)
-            .apply { setPadding(dp(10), 0, dp(10), 0) }
-        fun stepFeedParallel(delta: Int) {
-            feedParallel = (feedParallel + delta).coerceIn(4, 64)
-            valueTv.text = feedParallel.toString()
-            getSharedPreferences("settings", 0).edit()
-                .putInt("feed_parallel", feedParallel).apply()
-        }
-        val stepperRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
-            addView(Ui.text(this@MainActivity, "フィード並列", 15f, Ui.TEXT),
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(Ui.chip(this@MainActivity, "−").apply {
-                setOnClickListener { stepFeedParallel(-4) }
-            })
-            addView(valueTv)
-            addView(Ui.chip(this@MainActivity, "＋").apply {
-                setOnClickListener { stepFeedParallel(4) }
-            })
-        }
+        // v0.1.26: the feed-parallel stepper moved to the settings
+        // screen -- the picker is just the group list again.
         val list = android.widget.ListView(this).apply {
             choiceMode = android.widget.ListView.CHOICE_MODE_SINGLE
             adapter = android.widget.ArrayAdapter(
@@ -375,14 +411,9 @@ class MainActivity : AppCompatActivity() {
             )
             setItemChecked(checked, true)
         }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(stepperRow)
-            addView(list)
-        }
         val dialog = android.app.AlertDialog.Builder(this)
             .setTitle("フィードのグループ")
-            .setView(container)
+            .setView(list)
             .setNegativeButton("キャンセル", null)
             .create()
         list.setOnItemClickListener { _, _, which, _ ->
@@ -397,6 +428,9 @@ class MainActivity : AppCompatActivity() {
                 .putString("feed_group", name).apply()
             loadAnchor(name)
             refreshGroupChip()
+            // v0.1.26: show the new group's cached feed at once,
+            // then fetch fresh in the background.
+            restoreFeedCache(name)
             loadFeed()
         }
         dialog.show()
@@ -404,6 +438,36 @@ class MainActivity : AppCompatActivity() {
 
     private fun currentGroupIds(): List<String> =
         groups.firstOrNull { it.first == currentGroup }?.second ?: emptyList()
+
+    /** Parses the bridge feed payload ({items: [...], errors: {...}})
+     * into videos. Shared by the fetch callback and the disk-cache
+     * restore, so both show exactly the same rows. */
+    private fun parseFeedItems(data: JSONObject): List<Video> {
+        val itemsArr = data.optJSONArray("items") ?: return emptyList()
+        val items = ArrayList<Video>()
+        for (i in 0 until itemsArr.length()) {
+            val v = Video.from(itemsArr.getJSONObject(i))
+            if (v.id.isNotBlank()) items.add(v)
+        }
+        return items
+    }
+
+    /** Shows the last good feed for [group] from disk (v0.1.26),
+     * if one was saved. A no-op when there is none or it does not
+     * parse -- the fetch that follows fills the list. Does not touch
+     * the new-count bookkeeping: a cached restore is not a refresh. */
+    private fun restoreFeedCache(group: String) {
+        val raw = FeedCache.load(filesDir, group) ?: return
+        val items = try {
+            parseFeedItems(JSONObject(raw))
+        } catch (e: Exception) {
+            return
+        }
+        if (items.isEmpty()) return
+        feedAdapter.set(items)
+        displayedGroup = group
+        restoreScrollAnchor()
+    }
 
     private fun loadFeed() {
         val ids = currentGroupIds()
@@ -418,9 +482,22 @@ class MainActivity : AppCompatActivity() {
         // the new group's anchor with the old feed's position.
         if (displayedGroup == currentGroup) captureScrollAnchor()
         val groupAtCall = currentGroup
+        // v0.1.26: feed parallelism is read fresh here (it now lives
+        // on the settings screen), so a change there applies to the
+        // next refresh without restarting the app.
+        val feedParallel = getSharedPreferences("settings", 0)
+            .getInt("feed_parallel", 32)
         status.setTextColor(Ui.MUTED)
         status.text = "feed を取得中…"
+        feedInFlight++
         Bridge.call("feeds", JSONArray(ids).toString(), feedParallel) { data, err ->
+            // Every fetch completes here -- success, failure, or
+            // stale -- so the in-flight count and the auto-refresh
+            // clock are settled first, before any early return.
+            feedInFlight = (feedInFlight - 1).coerceAtLeast(0)
+            lastFeedRefreshMs = System.currentTimeMillis()
+            getSharedPreferences("settings", 0).edit()
+                .putLong("feed_last_refresh_ms", lastFeedRefreshMs).apply()
             // A group switch during the fetch starts its own load;
             // this stale result must not overwrite the new feed.
             if (groupAtCall != currentGroup) return@call
@@ -428,14 +505,10 @@ class MainActivity : AppCompatActivity() {
                 status.text = "feed 取得に失敗しました: $err"
                 return@call
             }
-            val itemsArr = data.optJSONArray("items")
-            val items = ArrayList<Video>()
-            if (itemsArr != null) {
-                for (i in 0 until itemsArr.length()) {
-                    val v = Video.from(itemsArr.getJSONObject(i))
-                    if (v.id.isNotBlank()) items.add(v)
-                }
-            }
+            val items = parseFeedItems(data)
+            // v0.1.26: a (partial) success is the new cache -- the
+            // next cold start and the next refresh both open on it.
+            FeedCache.save(filesDir, groupAtCall, data.toString())
             val errors = data.optJSONObject("errors")
             val errCount = errors?.length() ?: 0
             // New-since-last-update count (v0.1.11): the previous
