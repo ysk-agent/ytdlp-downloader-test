@@ -14,6 +14,16 @@ Design (measured 2026-11-16 on the Muse VM):
   published timestamps, exact view counts and the video description —
   metadata the browse grid only carries in compact/relative form or
   not at all.
+  RSS has been intermittently 503-gated per host since Sep 2026
+  (2027-01-01: 138/156 経済 channels on home WiFi, 126 on mobile,
+  retries included), so a channel whose RSS fetch fails falls back
+  to the browse route below (see feed_fallback): same ChannelFeed
+  shape, approximate published dates parsed from the relative text.
+  A yt-dlp flat extract of the uploads playlist was measured as the
+  alternative and rejected: ~11 s per channel (vs ~2 s for browse)
+  and, without the approximate_date extractor arg, NO timestamp at
+  all. Listing via browse needed no JS runtime and no PO Token
+  (verified 2027-01-01 on the VM over the phone's egress).
 - Transport quirk of the Muse VM egress (measured 2026-11-16): on a
   single HTTP/2 connection, parallel requests are served strictly one
   at a time (~0.12-0.14 s apart, a clean staircase), while HTTP/1.1
@@ -50,7 +60,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -92,6 +102,77 @@ class SchemaError(Exception):
 
 class ChannelNotFoundError(Exception):
     """The channel ID (or handle) does not exist."""
+
+
+# The bridge gives a whole feed batch 90 s; the batch is cut off
+# inside that budget so a refresh returns partial results instead of
+# timing out entirely (encoding the result needs a few seconds).
+_FEEDS_FALLBACK_DEADLINE_SECONDS = 85.0
+
+
+_RELATIVE_TIME_RE = re.compile(
+    r"(\d+)\s*(秒|分|時間|日|週間|か月|ヵ月|年)前"
+    r"|(\d+)\s*(seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s+ago"
+)
+
+
+def parse_relative_published(
+    text: str | None, now: datetime | None = None
+) -> datetime | None:
+    """Parse browse relative published text ("10 日前", "2 weeks ago")
+    into an approximate aware datetime. Months/years are 30/365 days
+    by definition, so dates are coarse -- good enough for the feed's
+    newest-first sort, where ties keep the tab's latest-first order.
+    Returns None when the text carries no usable time ("配信予定" etc).
+    """
+    if not text:
+        return None
+    m = _RELATIVE_TIME_RE.search(text)
+    if not m:
+        return None
+    if m.group(1):
+        n = int(m.group(1))
+        delta = {
+            "秒": timedelta(seconds=n),
+            "分": timedelta(minutes=n),
+            "時間": timedelta(hours=n),
+            "日": timedelta(days=n),
+            "週間": timedelta(weeks=n),
+            "か月": timedelta(days=30 * n),
+            "ヵ月": timedelta(days=30 * n),
+            "年": timedelta(days=365 * n),
+        }[m.group(2)]
+    else:
+        n = int(m.group(3))
+        delta = {
+            "second": timedelta(seconds=n),
+            "minute": timedelta(minutes=n),
+            "hour": timedelta(hours=n),
+            "day": timedelta(days=n),
+            "week": timedelta(weeks=n),
+            "month": timedelta(days=30 * n),
+            "year": timedelta(days=365 * n),
+        }[m.group(4).lower().rstrip("s")]
+    base = now or datetime.now(timezone.utc)
+    return base - delta
+
+
+_VIEW_COUNT_RE = re.compile(r"([\d,.]+)\s*(万|億)?")
+
+
+def parse_view_count_text(text: str | None) -> int | None:
+    """'5391回視聴' -> 5391; '1.2万回視聴' -> 12000. None when unparseable."""
+    if not text:
+        return None
+    m = _VIEW_COUNT_RE.search(text.replace(",", ""))
+    if not m:
+        return None
+    try:
+        n = float(m.group(1))
+    except ValueError:
+        return None
+    mult = {"万": 10_000, "億": 100_000_000}.get(m.group(2), 1)
+    return int(n * mult)
 
 
 def thumbnail_url(video_id: str, size: str = "hqdefault") -> str:
@@ -657,13 +738,46 @@ class YoutubeChannelClient:
         assert last_exc is not None
         raise last_exc
 
+    async def feed_fallback(
+        self, channel_id: str, limit: int = 15
+    ) -> ChannelFeed:
+        """InnerTube-browse fallback for one channel whose RSS fetch
+        failed. Same ChannelFeed shape as feed(): the videos tab,
+        latest first, capped at `limit` (RSS parity). Raises like
+        feed() on failure, so the caller keeps the channel in errors.
+        """
+        page = await self.videos(channel_id, sort="latest")
+        feed = ChannelFeed(
+            channel_id=channel_id,
+            channel_name=page.channel.name if page.channel else None,
+        )
+        for v in page.items[:limit]:
+            feed.items.append(
+                FeedItem(
+                    video_id=v.video_id,
+                    title=v.title,
+                    published_at=parse_relative_published(v.published_text),
+                    view_count=parse_view_count_text(v.view_count_text),
+                    is_shorts=v.is_shorts,
+                )
+            )
+        return feed
+
     async def feeds(
         self, channel_ids: list[str], concurrency: int = 32
     ) -> tuple[dict[str, ChannelFeed], dict[str, Exception]]:
         """Fetch many channels' feeds in parallel.
 
         Returns (feeds, errors): one channel's failure never fails the
-        batch, which is what polling many channels needs.
+        batch, which is what polling many channels needs. Per channel:
+        RSS first, and on RSS failure (except 404 -- a missing channel
+        has no browse listing either) the InnerTube browse fallback
+        (feed_fallback) runs for that channel right away, so the
+        fallback work overlaps the RSS phase instead of waiting for
+        all of it. The whole batch is cut off at a deadline inside
+        the bridge's 90 s budget, so a refresh under a full RSS
+        outage still returns partial results instead of timing out
+        entirely.
         """
         sem = asyncio.Semaphore(concurrency)
         feeds: dict[str, ChannelFeed] = {}
@@ -673,8 +787,23 @@ class YoutubeChannelClient:
             async with sem:
                 try:
                     feeds[cid] = await self.feed(cid)
+                    return
+                except ChannelNotFoundError as e:
+                    errors[cid] = e
+                    return
                 except Exception as e:  # noqa: BLE001 - collected per channel
                     errors[cid] = e
+                try:
+                    feeds[cid] = await self.feed_fallback(cid)
+                except Exception:  # noqa: BLE001 - stays in errors
+                    return
+                errors.pop(cid, None)
 
-        await asyncio.gather(*(one(cid) for cid in channel_ids))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(one(cid) for cid in channel_ids)),
+                timeout=_FEEDS_FALLBACK_DEADLINE_SECONDS,
+            )
+        except TimeoutError:
+            pass  # partial results: feeds/errors hold what finished
         return feeds, errors

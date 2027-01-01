@@ -67,7 +67,10 @@ def _run(coro_fn) -> str:
 def feeds(channel_ids_json: str, concurrency: int = 32) -> str:
     """Parallel feed batch. Returns a flat item list sorted newest first,
     each item carrying its channel name, plus per-channel error types.
-    The concurrency is the UI's feed-parallel knob (v0.1.22)."""
+    The concurrency is the UI's feed-parallel knob (v0.1.22). Channels
+    whose RSS fetch fails are re-listed via the InnerTube browse
+    fallback (v0.1.24) inside the 90 s budget; fallback items carry
+    approximate published dates parsed from relative text."""
 
     async def go():
         from yt_channel import YoutubeChannelClient
