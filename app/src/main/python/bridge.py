@@ -70,7 +70,10 @@ def feeds(channel_ids_json: str, concurrency: int = 32) -> str:
     The concurrency is the UI's feed-parallel knob (v0.1.22). Channels
     whose RSS fetch fails are re-listed via the InnerTube browse
     fallback (v0.1.24) inside the 90 s budget; fallback items carry
-    approximate published dates parsed from relative text."""
+    approximate published dates parsed from relative text. Once the
+    RSS gate is established for the batch, later channels try RSS
+    once only (v0.1.25 circuit breaker -- the retry backoff, not
+    the fallback parallelism, sets the refresh time under a gate)."""
 
     async def go():
         from yt_channel import YoutubeChannelClient

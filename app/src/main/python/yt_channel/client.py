@@ -108,6 +108,18 @@ class ChannelNotFoundError(Exception):
 # inside that budget so a refresh returns partial results instead of
 # timing out entirely (encoding the result needs a few seconds).
 _FEEDS_FALLBACK_DEADLINE_SECONDS = 85.0
+# RSS-gate circuit breaker (v0.1.25): once this many channels in one
+# batch have exhausted their RSS retries on a 429/503, the gate is
+# established for the whole batch and later channels try RSS once
+# only, then fall back immediately. Measured 2027-01-01: with the
+# gate active, a gated channel spends a median 7.4 s in feed()
+# (two backoff sleeps) holding a semaphore slot while the browse
+# fallback behind it is ~0.8 s of work, so the retries -- not the
+# fallback parallelism -- set the refresh time (156 channels:
+# 79 s at conc 16, 45 s at 32; at 64 the fallback itself slows
+# to a 2.6 s median and starts erroring, so raising the knob
+# past 32 does not help either).
+_RSS_GATE_BREAKER_TRIPS = 8
 
 
 _RELATIVE_TIME_RE = re.compile(
@@ -706,7 +718,7 @@ class YoutubeChannelClient:
 
     # -- feed -----------------------------------------------------------------
 
-    async def feed(self, channel_id: str) -> ChannelFeed:
+    async def feed(self, channel_id: str, attempts: int = 3) -> ChannelFeed:
         assert self._feed_client is not None
         # YouTube's RSS endpoint rate-limits per IP in bursts
         # (measured 2026-12-09: after the first request or two,
@@ -714,9 +726,13 @@ class YoutubeChannelClient:
         # clears after a short pause). 429/503 and transport
         # errors are therefore retried with backoff -- 3 attempts
         # total, ~1.5 s then ~4 s plus jitter. 404 stays an
-        # immediate ChannelNotFoundError.
+        # immediate ChannelNotFoundError. `attempts` lets the batch
+        # caller cut retries to 1 once the gate is established
+        # (see feeds()): the backoff sleeps otherwise occupy a
+        # semaphore slot for ~7 s per gated channel while the
+        # fallback behind it is ~1 s of work.
         last_exc: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(max(1, attempts)):
             if attempt:
                 await asyncio.sleep(
                     (1.5, 4.0)[attempt - 1] + random.uniform(0, 0.5)
@@ -774,23 +790,38 @@ class YoutubeChannelClient:
         has no browse listing either) the InnerTube browse fallback
         (feed_fallback) runs for that channel right away, so the
         fallback work overlaps the RSS phase instead of waiting for
-        all of it. The whole batch is cut off at a deadline inside
-        the bridge's 90 s budget, so a refresh under a full RSS
-        outage still returns partial results instead of timing out
-        entirely.
+        all of it. Once the RSS gate is established for the batch
+        (see _RSS_GATE_BREAKER_TRIPS), later channels try RSS once
+        only -- the retry backoff is the batch's real bottleneck
+        under a gate, not the fallback parallelism. The whole batch
+        is cut off at a deadline inside the bridge's 90 s budget,
+        so a refresh under a full RSS outage still returns partial
+        results instead of timing out entirely.
         """
         sem = asyncio.Semaphore(concurrency)
         feeds: dict[str, ChannelFeed] = {}
         errors: dict[str, Exception] = {}
+        gate_trips = 0
 
         async def one(cid: str) -> None:
+            nonlocal gate_trips
             async with sem:
                 try:
-                    feeds[cid] = await self.feed(cid)
+                    feeds[cid] = await self.feed(
+                        cid,
+                        attempts=(
+                            1
+                            if gate_trips >= _RSS_GATE_BREAKER_TRIPS
+                            else 3
+                        ),
+                    )
                     return
                 except ChannelNotFoundError as e:
                     errors[cid] = e
                     return
+                except GateError as e:
+                    gate_trips += 1
+                    errors[cid] = e
                 except Exception as e:  # noqa: BLE001 - collected per channel
                     errors[cid] = e
                 try:
